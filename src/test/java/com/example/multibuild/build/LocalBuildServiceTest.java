@@ -48,4 +48,15 @@ class LocalBuildServiceTest {
         assertThat(service("").command(repo)).containsExactly("gradle", "clean", "build", "publishToMavenLocal");
         assertThat(service("/opt/gradle/bin/gradle").command(repo).get(0)).isEqualTo("/opt/gradle/bin/gradle");
     }
+
+    // A migrated repo still carrying its pom.xml (migrate.keep.maven) builds with Gradle.
+    @Test
+    void repoWithPomAndGradleBuild_buildsWithGradle() {
+        Path repo = Fixtures.copy("repo-a", tempDir);
+        write(repo.resolve("settings.gradle.kts"), "rootProject.name = \"a\"\n");
+        write(repo.resolve("gradlew"), "#!/bin/sh");
+
+        assertThat(service("").command(repo)).containsExactly(
+                repo.resolve("gradlew").toAbsolutePath().toString(), "clean", "build", "publishToMavenLocal");
+    }
 }
