@@ -185,13 +185,17 @@ final class GradleDeclarations {
     }
 
     // Name of the property a version reference points to: "$x", "${x}", "${project.x}",
-    // "${property('x')}", "${rootProject.ext.x}", "${extra["x"]}" → "x". Null for literals.
+    // "${property('x')}", "${rootProject.ext.x}", "${extra["x"]}", "${providers.gradleProperty("x").get()}" → "x".
+    // Null for literals.
     static String referenceName(String version) {
         if (version == null || !version.startsWith("$")) return null;
         String s = version.startsWith("${") && version.endsWith("}")
                 ? version.substring(2, version.length() - 1).trim()
                 : version.substring(1);
-        s = s.replaceFirst("^(?:project|rootProject)\\.", "");
+        s = s.replaceFirst("^(?:project|rootProject|settings)\\.", "");
+        Matcher provider = Pattern.compile("^providers\\.gradleProperty\\(\\s*[\"']([^\"']+)[\"']\\s*\\)"
+                + "(?:\\.get\\(\\)|\\.orNull|\\.getOrNull\\(\\))?$").matcher(s);
+        if (provider.matches()) return provider.group(1);
         Matcher call = Pattern.compile("^(?:(?:find)?[Pp]roperty|(?:ext|extra)\\.get)\\(\\s*[\"']([^\"']+)[\"']\\s*\\)"
                 + "(?:\\s*as\\s+String)?$").matcher(s);
         if (call.matches()) return call.group(1);

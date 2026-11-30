@@ -1,34 +1,64 @@
 package com.example.multibuild.gradle;
 
+import com.example.multibuild.buildsystem.BuildSystem;
 import com.example.multibuild.buildsystem.DependencyUpdater;
 import com.example.multibuild.gradle.GradleDeclarations.DependencyRef;
+import com.example.multibuild.model.Module;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 // Updates versions of in-scope dependencies in Gradle builds — the Gradle counterpart of the Maven
-// DependencyVersionUpdater. Covers dependencies, constraints and platform() declarations in every
-// project script. A literal version is rewritten in place; a version reference ($libVersion,
-// ${property('libVersion')}, ...) is followed to its definition (script ext/def/val or gradle.properties)
-// and the definition is rewritten, once per property even when several modules use it.
+// DependencyVersionUpdater. A version may live in any of the places a Gradle build keeps one, and is rewritten
+// where it is defined, once even when several declarations share it:
+//   - a literal in a project script, a convention plugin (build-logic / buildSrc) or build-logic's own build script;
+//   - a property reference ($libVersion, ${property('libVersion')}, `val libVersion: String by project`, ...)
+//     followed to its definition: the script's ext/def/val, then gradle.properties. A convention plugin runs in
+//     the projects applying it, so it sees the root build's gradle.properties; build-logic's build script is a
+//     build of its own and sees build-logic/gradle.properties only;
+//   - gradle/libs.versions.toml: a library's version or the [versions] entry it references;
+//   - a version catalog imported in settings (from("g:a:v") — the parent repo's published catalog), literal or a
+//     reference to the root gradle.properties.
+// A parent repo publishes, besides its modules, its build-logic (plugin markers <id>:<id>.gradle.plugin) and its
+// catalog (<group>:<rootProject.name>-catalog), at the version of its modules. Those are no modules, so their new
+// version is the one of the modules of the workspace repo publishing them (a sibling of the repo updated).
 @Component
 public class GradleDependencyUpdater implements DependencyUpdater {
 
     private static final Logger log = LoggerFactory.getLogger(GradleDependencyUpdater.class);
 
+    // from("g:a:v") in settings; v is a literal or a reference ($x, ${x}, ${providers.gradleProperty("x").get()})
+    private static final Pattern CATALOG_IMPORT = Pattern.compile(
+            "\\bfrom\\(\\s*[\"']([^:\"'\\s]+):([^:\"'\\s]+):(\\$\\{[^}\\n]*\\}|[^:\"'\\s)]+)[\"']\\s*\\)");
+
     @Override
     public Set<Path> update(List<Path> repoRoots, Map<String, String> versionByKey) {
         Set<Path> modified = new LinkedHashSet<>();
+        Map<Path, Map<String, String>> publishedByWorkspace = new HashMap<>();
         for (Path repoRoot : repoRoots) {
             try {
-                if (updateRepo(repoRoot, versionByKey)) modified.add(repoRoot);
+                Map<String, String> versions = new HashMap<>(versionByKey);
+                Path workspace = repoRoot.toAbsolutePath().getParent();
+                if (workspace != null) {
+                    publishedByWorkspace.computeIfAbsent(workspace, w -> publishedBuildLogic(w, versionByKey))
+                            .forEach(versions::putIfAbsent);
+                }
+                if (new RepoUpdate(repoRoot, versions).run()) modified.add(repoRoot);
             } catch (RuntimeException e) {
                 log.error("Failed to update dependency versions in {}: {}", repoRoot, e.getMessage());
             }
@@ -36,142 +66,195 @@ public class GradleDependencyUpdater implements DependencyUpdater {
         return modified;
     }
 
-    private boolean updateRepo(Path repoRoot, Map<String, String> versionByKey) {
-        GradleBuild build = GradleBuild.load(repoRoot);
-        GradleScript rootScript = GradleScript.read(build.rootProject().buildFile());
-        ScriptEdits edits = new ScriptEdits();
-        Map<Path, Map<String, String>> propertyEdits = new LinkedHashMap<>();
-        Set<String> handledProperties = new LinkedHashSet<>();
+    // Plugin markers and catalogs published by the Gradle repos of a workspace → the new version of the modules
+    // of the repo publishing them (only repos with an in-scope module).
+    static Map<String, String> publishedBuildLogic(Path workspace, Map<String, String> versionByKey) {
+        Map<String, String> result = new LinkedHashMap<>();
+        List<Path> repos;
+        try (Stream<Path> s = Files.list(workspace)) {
+            repos = s.filter(Files::isDirectory).sorted().toList();
+        } catch (IOException e) {
+            return result;
+        }
+        GradleParser parser = new GradleParser();
+        for (Path repo : repos) {
+            if (!Files.isDirectory(repo.resolve("build-logic")) || BuildSystem.detect(repo) != BuildSystem.GRADLE) continue;
+            String version = null;
+            try {
+                for (Module m : parser.parse(repo).getModules()) {
+                    version = versionByKey.get(m.getArtifact().key());
+                    if (version != null) break;
+                }
+            } catch (RuntimeException e) {
+                log.debug("Cannot parse {}: {}", repo, e.getMessage());
+            }
+            if (version == null) continue;
+            for (String id : ConventionPlugins.load(repo).byId.keySet()) result.put(id + ":" + id + ".gradle.plugin", version);
+            String group = GradleProperties.read(repo.resolve(GradleProperties.FILE_NAME)).get("group");
+            String root = ParentBuildLogic.rootName(ParentBuildLogic.readOrNull(ParentBuildLogic.settingsFile(repo)));
+            if (group != null && root != null) result.put(group + ":" + root + ParentBuildLogic.CATALOG_SUFFIX, version);
+        }
+        return result;
+    }
 
-        for (GradleBuild.Project project : build.projects) {
-            GradleScript script = project.isRoot() ? rootScript : GradleScript.read(project.buildFile());
-            if (script == null) continue;
-            GradlePropertyResolver resolver = new GradlePropertyResolver(build, project, script, rootScript);
+    // The update of one repo: script edits and gradle.properties edits are collected, then written together.
+    private static final class RepoUpdate {
+        final Path repoRoot;
+        final Map<String, String> versionByKey;
+        final GradleBuild build;
+        final GradleScript rootScript;
+        final ScriptEdits edits = new ScriptEdits();
+        final Map<Path, Map<String, String>> propertyEdits = new LinkedHashMap<>();
+        final Set<String> handledProperties = new LinkedHashSet<>();
 
+        RepoUpdate(Path repoRoot, Map<String, String> versionByKey) {
+            this.repoRoot = repoRoot;
+            this.versionByKey = versionByKey;
+            this.build = GradleBuild.load(repoRoot);
+            this.rootScript = GradleScript.read(build.rootProject().buildFile());
+        }
+
+        boolean run() {
+            for (GradleBuild.Project project : build.projects) {
+                GradleScript script = project.isRoot() ? rootScript : GradleScript.read(project.buildFile());
+                if (script == null) continue;
+                GradlePropertyResolver resolver = new GradlePropertyResolver(build, project, script, rootScript);
+                updateScript(script, resolver::locate);
+            }
+            // convention plugins (build-logic / buildSrc): they run in the projects applying them
+            for (GradleScript convention : ConventionPlugins.load(repoRoot).byId.values()) {
+                GradlePropertyResolver resolver = new GradlePropertyResolver(build, build.rootProject(), convention, rootScript);
+                updateScript(convention, resolver::locate);
+            }
+            // build-logic's own build script (e.g. the plugin markers of a parent repo's build-logic)
+            for (String dir : List.of("build-logic", "buildSrc")) {
+                for (String name : List.of("build.gradle.kts", "build.gradle")) {
+                    GradleScript script = GradleScript.read(repoRoot.resolve(dir).resolve(name));
+                    if (script != null) updateScript(script, ref -> locateIn(script, ref));
+                }
+            }
+            boolean settingsChanged = updateCatalogImports();
+            boolean catalogChanged = updateCatalog();
+
+            boolean changed = !edits.isEmpty() || !propertyEdits.isEmpty() || catalogChanged || settingsChanged;
+            edits.write();
+            propertyEdits.forEach((file, props) -> props.forEach((k, v) -> GradleProperties.set(file, k, v)));
+            return changed;
+        }
+
+        void updateScript(GradleScript script, java.util.function.Function<String, GradlePropertyResolver.Location> locate) {
             for (DependencyRef ref : GradleDeclarations.dependencies(script, null)) {
                 String newVersion = versionByKey.get(ref.key());
                 if (newVersion == null || !ref.hasVersion()) continue;
-
                 if (!ref.isReference()) {
                     if (!newVersion.equals(ref.version())) {
-                        log.info("  {} {} -> {}", ref.key(), ref.version(), newVersion);
+                        log.info("  {} {} -> {} ({})", ref.key(), ref.version(), newVersion, repoRoot.relativize(script.file));
                         edits.replace(script, ref.versionStart(), ref.versionEnd(), newVersion);
                     }
                     continue;
                 }
-                GradlePropertyResolver.Location loc = resolver.locate(ref.version());
+                GradlePropertyResolver.Location loc = locate.apply(ref.version());
                 if (loc == null || "version".equals(loc.name())) {
-                    log.warn("Property for version '{}' of {} not found in {}; skipping",
-                            ref.version(), ref.key(), project.buildFile());
+                    log.warn("Property for version '{}' of {} not found for {}; skipping", ref.version(), ref.key(), script.file);
                     continue;
                 }
-                if (!handledProperties.add(loc.id())) continue;
-                if (newVersion.equals(loc.value())) continue;
-                log.info("  {} property {} {} -> {}", ref.key(), loc.name(), loc.value(), newVersion);
-                if (loc.script() != null) {
-                    edits.replace(loc.script(), loc.definition().valueStart(), loc.definition().valueEnd(), newVersion);
-                } else {
-                    propertyEdits.computeIfAbsent(loc.propertiesFile(), k -> new LinkedHashMap<>())
-                            .put(loc.name(), newVersion);
-                }
+                setProperty(loc, ref.key(), newVersion);
             }
         }
 
-        // literal versions in convention plugins (build-logic / buildSrc)
-        for (GradleScript convention : ConventionPlugins.load(repoRoot).byId.values()) {
-            for (DependencyRef ref : GradleDeclarations.dependencies(convention, null)) {
-                String newVersion = versionByKey.get(ref.key());
-                if (newVersion == null || !ref.hasVersion() || ref.isReference() || newVersion.equals(ref.version())) continue;
-                log.info("  {} {} -> {} ({})", ref.key(), ref.version(), newVersion, convention.file.getFileName());
-                edits.replace(convention, ref.versionStart(), ref.versionEnd(), newVersion);
+        void setProperty(GradlePropertyResolver.Location loc, String key, String newVersion) {
+            if (!handledProperties.add(loc.id()) || newVersion.equals(loc.value())) return;
+            Path file = loc.script() != null ? loc.script().file : loc.propertiesFile();
+            log.info("  {} property {} {} -> {} ({})", key, loc.name(), loc.value(), newVersion, repoRoot.relativize(file));
+            if (loc.script() != null) {
+                edits.replace(loc.script(), loc.definition().valueStart(), loc.definition().valueEnd(), newVersion);
+            } else {
+                propertyEdits.computeIfAbsent(loc.propertiesFile(), k -> new LinkedHashMap<>()).put(loc.name(), newVersion);
             }
         }
-        boolean settingsChanged = updateCatalogImports(repoRoot, versionByKey);
-        boolean catalogChanged = updateCatalog(repoRoot, versionByKey);
 
-        boolean changed = !edits.isEmpty() || !propertyEdits.isEmpty() || catalogChanged || settingsChanged;
-        edits.write();
-        propertyEdits.forEach((file, props) -> props.forEach((k, v) -> GradleProperties.set(file, k, v)));
-        return changed;
-    }
+        // A reference in a script of a build of its own (build-logic, settings): its definitions, then the
+        // gradle.properties next to it.
+        static GradlePropertyResolver.Location locateIn(GradleScript script, String reference) {
+            String name = GradleDeclarations.referenceName(reference);
+            if (name == null) return null;
+            GradleDeclarations.Definition d = GradleDeclarations.definition(script, name);
+            if (d != null) return new GradlePropertyResolver.Location(name, d.value(), script, d, null);
+            Path props = script.file.resolveSibling(GradleProperties.FILE_NAME);
+            String v = GradleProperties.read(props).get(name);
+            return v != null ? new GradlePropertyResolver.Location(name, v, null, null, props) : null;
+        }
 
-    private static final java.util.regex.Pattern CATALOG_IMPORT = java.util.regex.Pattern.compile(
-            "\\bfrom\\(\\s*[\"']([^:\"'\\s]+):([^:\"'\\s]+):([^:\"'\\s]+)[\"']\\s*\\)");
-
-    // Version catalogs imported in settings (from("g:a:v"), a parent repo's published catalog). The catalog
-    // is published with the parent repo's modules, so it follows them: its own key when it is in scope, else
-    // the version of a library of the same group and current version in gradle/libs.versions.toml (the
-    // parent pom, platform(parent)).
-    private boolean updateCatalogImports(Path repoRoot, Map<String, String> versionByKey) {
-        VersionCatalog catalog = VersionCatalog.read(repoRoot);
-        boolean changed = false;
-        for (String name : List.of("settings.gradle.kts", "settings.gradle")) {
-            Path file = repoRoot.resolve(name);
-            if (!java.nio.file.Files.isRegularFile(file)) continue;
-            String text;
-            try {
-                text = java.nio.file.Files.readString(file);
-            } catch (java.io.IOException e) {
-                throw new java.io.UncheckedIOException("Cannot read " + file, e);
-            }
-            java.util.regex.Matcher m = CATALOG_IMPORT.matcher(text);
-            StringBuilder sb = new StringBuilder();
-            while (m.find()) {
-                String group = m.group(1);
-                String old = m.group(3);
-                String next = versionByKey.get(group + ":" + m.group(2));
-                if (next == null && catalog != null) {
-                    for (VersionCatalog.Library lib : catalog.libraries.values()) {
-                        if (lib.group().equals(group) && old.equals(catalog.versionOf(lib)) && versionByKey.containsKey(lib.key())) {
-                            next = versionByKey.get(lib.key());
-                            break;
+        // Version catalogs imported in settings (from("g:a:v"), a parent repo's published catalog): its own key
+        // (the catalog published by a workspace repo), else the version of a library of the same group and current
+        // version in gradle/libs.versions.toml (the parent pom, platform(parent)).
+        boolean updateCatalogImports() {
+            VersionCatalog catalog = VersionCatalog.read(repoRoot);
+            boolean changed = false;
+            for (String name : List.of("settings.gradle.kts", "settings.gradle")) {
+                GradleScript settings = GradleScript.read(repoRoot.resolve(name));
+                if (settings == null) continue;
+                String text = settings.text;
+                Matcher m = CATALOG_IMPORT.matcher(text);
+                while (m.find()) {
+                    if (!settings.isCode(m.start())) continue;
+                    String group = m.group(1);
+                    String key = group + ":" + m.group(2);
+                    String version = m.group(3);
+                    boolean reference = version.startsWith("$");
+                    GradlePropertyResolver.Location loc = reference ? locateIn(settings, version) : null;
+                    if (reference && loc == null) {
+                        log.warn("Property for version '{}' of catalog {} not found in {}; skipping", version, key, name);
+                        continue;
+                    }
+                    String old = reference ? loc.value() : version;
+                    String next = versionByKey.get(key);
+                    if (next == null && catalog != null) {
+                        for (VersionCatalog.Library lib : catalog.libraries.values()) {
+                            if (lib.group().equals(group) && old.equals(catalog.versionOf(lib)) && versionByKey.containsKey(lib.key())) {
+                                next = versionByKey.get(lib.key());
+                                break;
+                            }
                         }
                     }
-                }
-                String replacement = m.group();
-                if (next != null && !next.equals(old)) {
-                    log.info("  {}:{} {} -> {} ({})", group, m.group(2), old, next, name);
-                    replacement = replacement.substring(0, m.start(3) - m.start()) + next + replacement.substring(m.end(3) - m.start());
+                    if (next == null || next.equals(old)) continue;
                     changed = true;
-                }
-                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
-            }
-            m.appendTail(sb);
-            if (!sb.toString().equals(text)) {
-                try {
-                    java.nio.file.Files.writeString(file, sb.toString());
-                } catch (java.io.IOException e) {
-                    throw new java.io.UncheckedIOException("Cannot write " + file, e);
+                    if (reference) {
+                        setProperty(loc, key, next);
+                    } else {
+                        log.info("  {} {} -> {} ({})", key, old, next, name);
+                        edits.replace(settings, m.start(3), m.end(3), next);
+                    }
                 }
             }
+            return changed;
         }
-        return changed;
-    }
 
-    // gradle/libs.versions.toml: a library's literal version, or the [versions] entry it references
-    // (rewritten once even when several libraries share it).
-    private boolean updateCatalog(Path repoRoot, Map<String, String> versionByKey) {
-        VersionCatalog catalog = VersionCatalog.read(repoRoot);
-        if (catalog == null) return false;
-        String text = catalog.text;
-        for (Map.Entry<String, String> e : versionByKey.entrySet()) {
-            VersionCatalog current = VersionCatalog.parse(text);
-            for (VersionCatalog.Library lib : current.libraries.values()) {
-                if (!lib.key().equals(e.getKey())) continue;
-                String old = current.versionOf(lib);
-                if (old != null && !old.equals(e.getValue())) {
-                    log.info("  {} {} -> {} ({}{})", lib.key(), old, e.getValue(), VersionCatalog.FILE,
-                            lib.versionRef() != null ? " [versions] " + lib.versionRef() : "");
+        // gradle/libs.versions.toml: a library's literal version, or the [versions] entry it references
+        // (rewritten once even when several libraries share it).
+        boolean updateCatalog() {
+            VersionCatalog catalog = VersionCatalog.read(repoRoot);
+            if (catalog == null) return false;
+            String text = catalog.text;
+            for (Map.Entry<String, String> e : versionByKey.entrySet()) {
+                VersionCatalog current = VersionCatalog.parse(text);
+                for (VersionCatalog.Library lib : current.libraries.values()) {
+                    if (!lib.key().equals(e.getKey())) continue;
+                    String old = current.versionOf(lib);
+                    if (old != null && !old.equals(e.getValue())) {
+                        log.info("  {} {} -> {} ({}{})", lib.key(), old, e.getValue(), VersionCatalog.FILE,
+                                lib.versionRef() != null ? " [versions] " + lib.versionRef() : "");
+                    }
                 }
+                text = current.withVersion(e.getKey(), e.getValue());
             }
-            text = current.withVersion(e.getKey(), e.getValue());
+            if (text.equals(catalog.text)) return false;
+            try {
+                Files.writeString(catalog.file, text, StandardCharsets.UTF_8);
+            } catch (IOException ex) {
+                throw new UncheckedIOException("Cannot write " + catalog.file, ex);
+            }
+            return true;
         }
-        if (text.equals(catalog.text)) return false;
-        try {
-            java.nio.file.Files.writeString(catalog.file, text, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (java.io.IOException ex) {
-            throw new java.io.UncheckedIOException("Cannot write " + catalog.file, ex);
-        }
-        return true;
     }
 }
