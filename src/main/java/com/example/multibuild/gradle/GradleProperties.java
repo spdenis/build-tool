@@ -5,9 +5,7 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -26,7 +24,9 @@ public final class GradleProperties {
         if (file == null || !Files.isRegularFile(file)) return result;
         try {
             Properties p = new Properties();
-            p.load(new StringReader(Files.readString(file, StandardCharsets.UTF_8)));
+            String text = Files.readString(file, StandardCharsets.UTF_8);
+            if (text.startsWith("\uFEFF")) text = text.substring(1);   // byte order mark
+            p.load(new StringReader(text));
             for (String name : p.stringPropertyNames()) result.put(name, p.getProperty(name).trim());
             return result;
         } catch (IOException e) {
@@ -48,21 +48,24 @@ public final class GradleProperties {
         }
     }
 
+    // The entry is found whatever its separator ("k=v", "k: v", "k v") and the file's line endings (LF / CRLF,
+    // leading byte order mark); a new entry uses the file's line ending.
     static String set(String content, String key, String value) {
-        Pattern entry = Pattern.compile("^(\\s*" + Pattern.quote(key) + "\\s*[=:]\\s*)(.*)$");
-        List<String> lines = new ArrayList<>(List.of(content.split("\n", -1)));
+        Pattern entry = Pattern.compile("^(\\uFEFF?[ \\t\\f]*" + Pattern.quote(key)
+                + "(?:[ \\t\\f]*[=:][ \\t\\f]*|[ \\t\\f]+))(.*?)[ \\t\\f]*$");
+        String[] lines = content.split("\n", -1);
         boolean found = false;
-        for (int i = 0; i < lines.size(); i++) {
-            Matcher m = entry.matcher(lines.get(i));
-            if (m.matches()) {
-                found = true;
-                if (!m.group(2).trim().equals(value)) {
-                    lines.set(i, m.group(1) + value);
-                }
-            }
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            boolean cr = line.endsWith("\r");
+            Matcher m = entry.matcher(cr ? line.substring(0, line.length() - 1) : line);
+            if (!m.matches()) continue;
+            found = true;
+            if (!m.group(2).equals(value)) lines[i] = m.group(1) + value + (cr ? "\r" : "");
         }
         if (found) return String.join("\n", lines);
-        String prefix = content.isEmpty() || content.endsWith("\n") ? content : content + "\n";
-        return prefix + key + "=" + value + "\n";
+        String eol = content.contains("\r\n") ? "\r\n" : "\n";
+        String prefix = content.isEmpty() || content.endsWith("\n") ? content : content + eol;
+        return prefix + key + "=" + value + eol;
     }
 }

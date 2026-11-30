@@ -287,4 +287,58 @@ class ParentVersionSourcesTest {
         assertThat(updater.update(List.of(repo), Map.of("com.dummy.module0:lib0", "2.0.1-SNAPSHOT"))).isEmpty();
         assertThat(read(repo.resolve("build-logic/build.gradle.kts"))).isEqualTo(buildLogic);
     }
+
+    // The parent catalog's version kept in gradle.properties (a property of its own, next to the project version)
+    // and read by settings in any of the usual ways; the parent repo is not in the workspace, so the catalog
+    // follows the parent's bom found in the build (platform(...) in a convention / the toml) at the same version.
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "kts|from(\"com.dummy.parent:parent-catalog:${providers.gradleProperty(\"parentCatalogVersion\").get()}\")",
+            "kts|from(\"com.dummy.parent:parent-catalog:${extra[\"parentCatalogVersion\"]}\")",
+            "kts|from(\"com.dummy.parent:parent-catalog:\" + providers.gradleProperty(\"parentCatalogVersion\").get())",
+            "kts|from(\"com.dummy.parent:parent-catalog:$parentCatalogVersion\")|val parentCatalogVersion: String by settings",
+            "kts|from(\"com.dummy.parent:parent-catalog:$catalogVersion\")|val catalogVersion = providers.gradleProperty(\"parentCatalogVersion\").get()",
+            "kts|from(\"com.dummy.parent:parent-catalog:\" + catalogVersion)|val catalogVersion: String = settings.extra[\"parentCatalogVersion\"] as String",
+            "groovy|from(\"com.dummy.parent:parent-catalog:${parentCatalogVersion}\")",
+            "groovy|from \"com.dummy.parent:parent-catalog:$parentCatalogVersion\"",
+            "groovy|from \"com.dummy.parent:parent-catalog:${catalogVersion}\"|def catalogVersion = providers.gradleProperty('parentCatalogVersion').get()"})
+    void catalogVersionInGradleProperties_isBumpedWithTheParent(String shape) {
+        String[] parts = shape.split("\\|");
+        boolean kts = parts[0].equals("kts");
+        Path repo = child("catalog-" + Integer.toHexString(shape.hashCode()), kts ? ".kts" : "");
+        String props = "group=com.dummy.module1\r\nversion=1.0.0-SNAPSHOT\r\nparentCatalogVersion=1.0.1-SNAPSHOT\r\n";
+        write(repo.resolve("gradle.properties"), props);
+        String settings = (kts ? "pluginManagement { includeBuild(\"build-logic\") }\n" : "pluginManagement { includeBuild 'build-logic' }\n")
+                + (parts.length > 2 ? parts[2] + "\n" : "")
+                + "dependencyResolutionManagement {\n    versionCatalogs {\n        "
+                + (kts ? "create(\"parentLibs\")" : "parentLibs") + " {\n            " + parts[1] + "\n        }\n    }\n}\n"
+                + (kts ? "rootProject.name = \"main1\"\ninclude(\"artifact1\")\n" : "rootProject.name = 'main1'\ninclude 'artifact1'\n");
+        write(repo.resolve("settings.gradle" + (kts ? ".kts" : "")), settings);
+        if (kts) {
+            write(repo.resolve("build-logic/src/main/kotlin/module1.main1-conventions.gradle.kts"), """
+                    plugins { `java-library` }
+                    dependencies { "api"(platform("com.dummy.parent:bom:1.0.1-SNAPSHOT")) }
+                    """);
+            write(repo.resolve("artifact1/build.gradle.kts"), "plugins { id(\"module1.main1-conventions\") }\n");
+        } else {
+            write(repo.resolve("gradle/libs.versions.toml"), """
+                    [versions]
+                    bom = "1.0.1-SNAPSHOT"
+                    [libraries]
+                    bom = { module = "com.dummy.parent:bom", version.ref = "bom" }
+                    """);
+            write(repo.resolve("build-logic/src/main/groovy/module1.main1-conventions.gradle"), """
+                    plugins { id 'java-library' }
+                    dependencies { api platform(libs.bom) }
+                    """);
+            write(repo.resolve("artifact1/build.gradle"), "plugins { id 'module1.main1-conventions' }\n");
+        }
+
+        assertThat(updater.update(List.of(repo), BUMP)).containsExactly(repo);
+
+        assertThat(read(repo.resolve("gradle.properties")))
+                .isEqualTo(props.replace("parentCatalogVersion=1.0.1-SNAPSHOT", "parentCatalogVersion=1.0.2-SNAPSHOT"));
+        assertThat(read(repo.resolve("settings.gradle" + (kts ? ".kts" : "")))).as("settings keep the reference").isEqualTo(settings);
+        assertThat(updater.update(List.of(repo), BUMP)).as("idempotent").isEmpty();
+    }
 }

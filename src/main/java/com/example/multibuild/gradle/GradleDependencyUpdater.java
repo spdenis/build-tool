@@ -42,9 +42,19 @@ public class GradleDependencyUpdater implements DependencyUpdater {
 
     private static final Logger log = LoggerFactory.getLogger(GradleDependencyUpdater.class);
 
-    // from("g:a:v") in settings; v is a literal or a reference ($x, ${x}, ${providers.gradleProperty("x").get()})
+    // from("g:a:v") / Groovy from 'g:a:v' in settings; v is a literal or a reference ($x, ${x},
+    // ${providers.gradleProperty("x").get()}, ${extra["x"]})
     private static final Pattern CATALOG_IMPORT = Pattern.compile(
-            "\\bfrom\\(\\s*[\"']([^:\"'\\s]+):([^:\"'\\s]+):(\\$\\{[^}\\n]*\\}|[^:\"'\\s)]+)[\"']\\s*\\)");
+            "\\bfrom\\s*\\(?\\s*[\"']([^:\"'\\s$]+):([^:\"'\\s$]+):(\\$\\{[^}\\n]*\\}|[^:\"'\\s)]+)[\"']");
+    // from("g:a:" + v): v a variable or a property lookup
+    private static final Pattern CATALOG_IMPORT_CONCAT = Pattern.compile(
+            "\\bfrom\\s*\\(?\\s*[\"']([^:\"'\\s$]+):([^:\"'\\s$]+):[\"']\\s*\\+\\s*"
+                    + "((?:providers\\.gradleProperty|(?:find)?[Pp]roperty)\\(\\s*[\"'][^\"']+[\"']\\s*\\)(?:\\.get\\(\\)|\\.orNull)?"
+                    + "|(?:settings\\.)?extra\\[\\s*[\"'][^\"']+[\"']\\s*\\]|[A-Za-z_]\\w*)");
+    // a settings / build-logic variable holding a Gradle property: val v = providers.gradleProperty("x").get(), ...
+    private static final String PROPERTY_LOOKUP =
+            "(?:providers\\.gradleProperty|(?:find)?[Pp]roperty)\\(\\s*[\"']([^\"']+)[\"']\\s*\\)"
+                    + "|(?:settings\\.)?extra\\[\\s*[\"']([^\"']+)[\"']\\s*\\]";
 
     @Override
     public Set<Path> update(List<Path> repoRoots, Map<String, String> versionByKey) {
@@ -180,54 +190,80 @@ public class GradleDependencyUpdater implements DependencyUpdater {
             if (name == null) return null;
             GradleDeclarations.Definition d = GradleDeclarations.definition(script, name);
             if (d != null) return new GradlePropertyResolver.Location(name, d.value(), script, d, null);
+            Matcher alias = Pattern.compile("(?<![\\w.$])(?:val|var|def|String)\\s+" + Pattern.quote(name)
+                    + "(?:\\s*:\\s*String\\??)?\\s*=\\s*(?:" + PROPERTY_LOOKUP + ")").matcher(script.text);
+            while (alias.find()) {
+                if (script.isCode(alias.start())) {
+                    name = alias.group(1) != null ? alias.group(1) : alias.group(2);
+                    break;
+                }
+            }
             Path props = script.file.resolveSibling(GradleProperties.FILE_NAME);
             String v = GradleProperties.read(props).get(name);
             return v != null ? new GradlePropertyResolver.Location(name, v, null, null, props) : null;
         }
 
-        // Version catalogs imported in settings (from("g:a:v"), a parent repo's published catalog): its own key
-        // (the catalog published by a workspace repo), else the version of a library of the same group and current
-        // version in gradle/libs.versions.toml (the parent pom, platform(parent)).
+        // Version catalogs imported in settings (from("g:a:v"), a parent repo's published catalog), the version
+        // literal or a property (gradle.properties next to settings): its own key (the catalog published by a
+        // workspace repo), else the new version of an in-scope dependency of the same group at the same current
+        // version (the parent pom, platform(parent)) — in gradle/libs.versions.toml or any script of the build.
         boolean updateCatalogImports() {
-            VersionCatalog catalog = VersionCatalog.read(repoRoot);
             boolean changed = false;
             for (String name : List.of("settings.gradle.kts", "settings.gradle")) {
                 GradleScript settings = GradleScript.read(repoRoot.resolve(name));
                 if (settings == null) continue;
-                String text = settings.text;
-                Matcher m = CATALOG_IMPORT.matcher(text);
-                while (m.find()) {
-                    if (!settings.isCode(m.start())) continue;
-                    String group = m.group(1);
-                    String key = group + ":" + m.group(2);
-                    String version = m.group(3);
-                    boolean reference = version.startsWith("$");
-                    GradlePropertyResolver.Location loc = reference ? locateIn(settings, version) : null;
-                    if (reference && loc == null) {
-                        log.warn("Property for version '{}' of catalog {} not found in {}; skipping", version, key, name);
-                        continue;
-                    }
-                    String old = reference ? loc.value() : version;
-                    String next = versionByKey.get(key);
-                    if (next == null && catalog != null) {
-                        for (VersionCatalog.Library lib : catalog.libraries.values()) {
-                            if (lib.group().equals(group) && old.equals(catalog.versionOf(lib)) && versionByKey.containsKey(lib.key())) {
-                                next = versionByKey.get(lib.key());
-                                break;
-                            }
+                for (Pattern pattern : List.of(CATALOG_IMPORT, CATALOG_IMPORT_CONCAT)) {
+                    Matcher m = pattern.matcher(settings.text);
+                    while (m.find()) {
+                        if (!settings.isCode(m.start())) continue;
+                        String group = m.group(1);
+                        String key = group + ":" + m.group(2);
+                        String version = pattern == CATALOG_IMPORT ? m.group(3) : "${" + m.group(3) + "}";
+                        boolean reference = version.startsWith("$");
+                        GradlePropertyResolver.Location loc = reference ? locateIn(settings, version) : null;
+                        if (reference && loc == null) {
+                            log.warn("Property for version '{}' of catalog {} not found in {}; skipping", m.group(3), key, name);
+                            continue;
                         }
-                    }
-                    if (next == null || next.equals(old)) continue;
-                    changed = true;
-                    if (reference) {
-                        setProperty(loc, key, next);
-                    } else {
-                        log.info("  {} {} -> {} ({})", key, old, next, name);
-                        edits.replace(settings, m.start(3), m.end(3), next);
+                        String old = reference ? loc.value() : version;
+                        String next = versionByKey.containsKey(key) ? versionByKey.get(key) : sameGroupAndVersion(group, old);
+                        if (next == null || next.equals(old)) continue;
+                        changed = true;
+                        if (reference) {
+                            setProperty(loc, key, next);
+                        } else {
+                            log.info("  {} {} -> {} ({})", key, old, next, name);
+                            edits.replace(settings, m.start(3), m.end(3), next);
+                        }
                     }
                 }
             }
             return changed;
+        }
+
+        // The new version of an in-scope dependency of the build with the given group and current version.
+        String sameGroupAndVersion(String group, String current) {
+            VersionCatalog catalog = VersionCatalog.read(repoRoot);
+            if (catalog != null) {
+                for (VersionCatalog.Library lib : catalog.libraries.values()) {
+                    if (lib.group().equals(group) && current.equals(catalog.versionOf(lib)) && versionByKey.containsKey(lib.key())) {
+                        return versionByKey.get(lib.key());
+                    }
+                }
+            }
+            try {
+                for (Module module : new GradleParser().parse(repoRoot).getModules()) {
+                    for (com.example.multibuild.model.Dependency d : module.getDependencies()) {
+                        if (d.getArtifact().getGroupId().equals(group) && current.equals(d.getArtifact().getVersion())
+                                && versionByKey.containsKey(d.getArtifact().key())) {
+                            return versionByKey.get(d.getArtifact().key());
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                log.debug("Cannot parse {}: {}", repoRoot, e.getMessage());
+            }
+            return null;
         }
 
         // gradle/libs.versions.toml: a library's literal version, or the [versions] entry it references

@@ -97,4 +97,34 @@ class GradleVersionUpdaterTest {
         updater.setVersions(repo, "1.0");
         assertThat(read(repo.resolve("build.gradle"))).isEqualTo("plugins { id 'java' }\n");
     }
+
+    // Windows line endings, a byte order mark, "key value" / "key: value": the entry is updated in place,
+    // never appended a second time.
+    @Test
+    void setVersions_updatesTheEntryInPlace_whateverTheFileFormat() {
+        write(repo.resolve("settings.gradle.kts"), "rootProject.name = \"a\"\n");
+        write(repo.resolve("build.gradle.kts"), "plugins { java }\n");
+        for (String props : new String[]{
+                "group=g\r\nversion=1.0.0-SNAPSHOT\r\nparentVersion=2.0.0\r\n",
+                "\uFEFFversion=1.0.0-SNAPSHOT\ngroup=g\n",
+                "group=g\nversion 1.0.0-SNAPSHOT\n",
+                "group=g\nversion: 1.0.0-SNAPSHOT   \n"}) {
+            write(repo.resolve("gradle.properties"), props);
+            assertThat(updater.getRootVersion(repo)).isEqualTo("1.0.0-SNAPSHOT");
+
+            updater.setVersions(repo, "1.0.1-SNAPSHOT");
+
+            String expected = props.replaceFirst("1\\.0\\.0-SNAPSHOT *", "1.0.1-SNAPSHOT");
+            assertThat(read(repo.resolve("gradle.properties"))).isEqualTo(expected);
+            assertThat(updater.getRootVersion(repo)).isEqualTo("1.0.1-SNAPSHOT");
+        }
+    }
+
+    @Test
+    void newEntry_usesTheFilesLineEnding() {
+        assertThat(GradleProperties.set("group=g\r\n", "version", "1")).isEqualTo("group=g\r\nversion=1\r\n");
+        assertThat(GradleProperties.set("group=g", "version", "1")).isEqualTo("group=g\nversion=1\n");
+        assertThat(GradleProperties.set("versionCode=3\n#version=0\n", "version", "1"))
+                .as("other keys and comments are no match").isEqualTo("versionCode=3\n#version=0\nversion=1\n");
+    }
 }
