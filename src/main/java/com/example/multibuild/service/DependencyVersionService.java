@@ -28,7 +28,8 @@ public class DependencyVersionService {
     @Value("${dry.mode:false}")
     private boolean dryMode;
 
-    @Value("${build.service:LOCAL}")
+    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos)
+    @Value("${build.service.force:${build.service:LOCAL}}")
     private BuildServiceType defaultBuildService;
 
     private final DependencyUpdater updater;

@@ -44,6 +44,9 @@ public class Main implements CommandLineRunner {
     @Value("${clone.dir}")
     private String cloneDir;
 
+    @Value("${build.service.force:}")
+    private String buildServiceForce;
+
     @Value("${build.enabled:false}")
     private boolean buildEnabled;
 
@@ -707,6 +710,9 @@ public class Main implements CommandLineRunner {
     private List<RepoConfig> loadRepos(String reposFile) throws IOException {
         List<RepoConfig> repos = objectMapper.readValue(
                 Paths.get(reposFile).toFile(), new TypeReference<List<RepoConfig>>() {});
+        // build.service.force: every repo is built by that service, whatever its buildService says — e.g. local
+        // builds of the whole estate, where Lightspeed repos are versioned like the others (<base>-<branch>-SNAPSHOT)
+        forceBuildService(repos, buildServiceForce);
         Set<String> seen = new LinkedHashSet<>();
         List<String> duplicates = new ArrayList<>();
         for (RepoConfig entry : repos) {
@@ -718,6 +724,12 @@ public class Main implements CommandLineRunner {
             System.exit(1);
         }
         return repos;
+    }
+
+    static void forceBuildService(List<RepoConfig> repos, String force) {
+        if (force == null || force.isBlank()) return;
+        BuildServiceType forced = BuildServiceType.fromValue(force.trim());
+        for (RepoConfig entry : repos) entry.setBuildService(forced);
     }
 
     private CloneResult cloneAndBranch(List<RepoConfig> repoEntries, Path workDir) {

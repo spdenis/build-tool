@@ -59,4 +59,18 @@ class LocalBuildServiceTest {
         assertThat(service("").command(repo)).containsExactly(
                 repo.resolve("gradlew").toAbsolutePath().toString(), "clean", "build", "publishToMavenLocal");
     }
+
+    @Test
+    void skipTests_mavenGetsSkipTests_gradleGetsAnInitScriptDisablingTestTasks() throws Exception {
+        LocalBuildService s = service("");
+        ReflectionTestUtils.setField(s, "skipTests", true);
+        Path maven = Fixtures.copy("repo-a", tempDir);
+        Path gradle = write(tempDir.resolve("g/settings.gradle.kts"), "").getParent();
+
+        assertThat(s.command(maven)).containsExactly("mvn", "clean", "install", "-DskipTests");
+        java.util.List<String> cmd = s.command(gradle);
+        assertThat(cmd.subList(0, 5)).containsExactly("gradle", "clean", "build", "publishToMavenLocal", "-I");
+        assertThat(java.nio.file.Files.readString(Path.of(cmd.get(5)))).isEqualTo(LocalBuildService.SKIP_TESTS_INIT_SCRIPT);
+        assertThat(s.command(gradle).get(5)).as("written once").isEqualTo(cmd.get(5));
+    }
 }

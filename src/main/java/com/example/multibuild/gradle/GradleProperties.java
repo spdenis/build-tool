@@ -5,7 +5,9 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -48,24 +50,37 @@ public final class GradleProperties {
         }
     }
 
-    // The entry is found whatever its separator ("k=v", "k: v", "k v") and the file's line endings (LF / CRLF,
+    // The entry is found whatever its separator ("k=v", "k: v", "k v") and the file's line endings (LF / CRLF / CR,
     // leading byte order mark); a new entry uses the file's line ending.
     static String set(String content, String key, String value) {
         Pattern entry = Pattern.compile("^(\\uFEFF?[ \\t\\f]*" + Pattern.quote(key)
                 + "(?:[ \\t\\f]*[=:][ \\t\\f]*|[ \\t\\f]+))(.*?)[ \\t\\f]*$");
-        String[] lines = content.split("\n", -1);
-        boolean found = false;
-        for (int i = 0; i < lines.length; i++) {
-            String line = lines[i];
-            boolean cr = line.endsWith("\r");
-            Matcher m = entry.matcher(cr ? line.substring(0, line.length() - 1) : line);
-            if (!m.matches()) continue;
-            found = true;
-            if (!m.group(2).equals(value)) lines[i] = m.group(1) + value + (cr ? "\r" : "");
+        // lines with their terminators: LF, CRLF or a lone CR (all line ends of a .properties file)
+        List<String> lines = new ArrayList<>();
+        List<String> ends = new ArrayList<>();
+        Matcher eolMatcher = Pattern.compile("\r\n|\r|\n").matcher(content);
+        int from = 0;
+        while (eolMatcher.find()) {
+            lines.add(content.substring(from, eolMatcher.start()));
+            ends.add(eolMatcher.group());
+            from = eolMatcher.end();
         }
-        if (found) return String.join("\n", lines);
-        String eol = content.contains("\r\n") ? "\r\n" : "\n";
-        String prefix = content.isEmpty() || content.endsWith("\n") ? content : content + eol;
+        lines.add(content.substring(from));
+        ends.add("");
+        boolean found = false;
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            Matcher m = entry.matcher(line);
+            if (m.matches()) {
+                found = true;
+                if (!m.group(2).equals(value)) line = m.group(1) + value;
+            }
+            out.append(line).append(ends.get(i));
+        }
+        if (found) return out.toString();
+        String eol = content.contains("\r\n") ? "\r\n" : content.contains("\n") ? "\n" : content.contains("\r") ? "\r" : "\n";
+        String prefix = content.isEmpty() || content.endsWith("\n") || content.endsWith("\r") ? content : content + eol;
         return prefix + key + "=" + value + eol;
     }
 }

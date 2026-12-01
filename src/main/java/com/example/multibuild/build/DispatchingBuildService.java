@@ -29,7 +29,8 @@ public class DispatchingBuildService implements BuildService {
 
     private static final Logger log = LoggerFactory.getLogger(DispatchingBuildService.class);
 
-    @Value("${build.service:LOCAL}")
+    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos)
+    @Value("${build.service.force:${build.service:LOCAL}}")
     private BuildServiceType defaultBuildService;
 
     private final BuildService localService;

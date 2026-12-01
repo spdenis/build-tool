@@ -39,6 +39,20 @@ public class LocalBuildService implements BuildService {
     @Value("${build.gradle.command:}")
     private String gradleCommand;
 
+    // Skips the tests of every repo: -DskipTests for Maven; for Gradle an init script disabling the Test tasks
+    // (unlike `-x test`, it does not fail a build without a test task, e.g. a repo publishing only a bom).
+    @Value("${build.skip.tests:false}")
+    private boolean skipTests;
+
+    static final String SKIP_TESTS_INIT_SCRIPT = """
+            // multibuild: build.skip.tests=true
+            allprojects {
+                tasks.withType(Test).configureEach { enabled = false }
+            }
+            """;
+
+    private Path skipTestsInitScript;
+
     @Override
     public void buildAll(List<List<Path>> layers, Map<Artifact, Module> moduleMap,
                          Map<Path, RepoConfig> repoConfigs, Set<String> completedRepoNames,
@@ -140,11 +154,31 @@ public class LocalBuildService implements BuildService {
                 cmd.add(isWindows ? "gradle.bat" : "gradle");
             }
             cmd.addAll(Arrays.asList(gradleTasks.trim().split("\\s+")));
+            if (skipTests) {
+                cmd.add("-I");
+                cmd.add(skipTestsInitScript().toString());
+            }
         } else {
             cmd.add(isWindows ? "mvn.cmd" : "mvn");
             cmd.addAll(Arrays.asList(goals.trim().split("\\s+")));
+            if (skipTests) cmd.add("-DskipTests");
         }
         return cmd;
+    }
+
+    // Written once per run, shared by the parallel builds of a layer.
+    private synchronized Path skipTestsInitScript() {
+        if (skipTestsInitScript == null) {
+            try {
+                Path file = Files.createTempFile("multibuild-skip-tests", ".init.gradle");
+                Files.writeString(file, SKIP_TESTS_INIT_SCRIPT);
+                file.toFile().deleteOnExit();
+                skipTestsInitScript = file;
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException("Cannot write the Gradle init script skipping tests", e);
+            }
+        }
+        return skipTestsInitScript;
     }
 
     private void run(Path repoRoot, List<String> cmd, String tool) {

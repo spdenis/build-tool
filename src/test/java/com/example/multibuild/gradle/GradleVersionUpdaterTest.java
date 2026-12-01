@@ -106,6 +106,8 @@ class GradleVersionUpdaterTest {
         write(repo.resolve("build.gradle.kts"), "plugins { java }\n");
         for (String props : new String[]{
                 "group=g\r\nversion=1.0.0-SNAPSHOT\r\nparentVersion=2.0.0\r\n",
+                "group=g\rversion=1.0.0-SNAPSHOT\rother=x\r",
+                "group=g\nversion=1.0.0-SNAPSHOT\r\nother=x\n",
                 "\uFEFFversion=1.0.0-SNAPSHOT\ngroup=g\n",
                 "group=g\nversion 1.0.0-SNAPSHOT\n",
                 "group=g\nversion: 1.0.0-SNAPSHOT   \n"}) {
