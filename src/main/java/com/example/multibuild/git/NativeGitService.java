@@ -210,7 +210,7 @@ public class NativeGitService implements GitService {
 
         String localMatch = exec(repoDir, "git", "branch", "--list", branchName);
         if (!localMatch.isBlank()) {
-            exec(repoDir, "git", "checkout", branchName);
+            exec(repoDir, "git", "checkout", branchName, "--");
             return false;
         }
 
@@ -232,7 +232,7 @@ public class NativeGitService implements GitService {
             execRemote(repoDir, fetchCmd.toArray(String[]::new));
             // DWIM checkout: if local branch already exists, switches to it;
             // if only the tracking ref exists, auto-creates a local tracking branch.
-            exec(repoDir, "git", "checkout", branchName);
+            exec(repoDir, "git", "checkout", branchName, "--");
             return false;
         }
 
@@ -240,7 +240,7 @@ public class NativeGitService implements GitService {
         // --no-track: a branch created from origin/<source> would otherwise track the SOURCE branch, which
         // makes `git push` fail ("upstream branch ... does not match the name of your current branch") or,
         // with push.default=upstream, push onto the source branch.
-        exec(repoDir, "git", "checkout", "--no-track", "-b", branchName, "origin/" + sourceBranch);
+        exec(repoDir, "git", "checkout", "--no-track", "-b", branchName, "origin/" + sourceBranch, "--");
         return true;
     }
 
@@ -274,7 +274,7 @@ public class NativeGitService implements GitService {
             return;
         }
         log.info("  Resetting {} to origin/{} in {}", branch, branch, repoDir.getFileName());
-        exec(repoDir, "git", "reset", "--hard", "origin/" + branch);
+        exec(repoDir, "git", "reset", "--hard", "origin/" + branch, "--");
     }
 
     // Removes the upstream of `branch` when it is another branch (or any upstream when `any` is set).
@@ -362,7 +362,7 @@ public class NativeGitService implements GitService {
         exec(repoDir, "git", "reset", "--hard");
         exec(repoDir, "git", "clean", "-fd");
         fetchBranch(repoDir, sourceBranch);
-        exec(repoDir, "git", "checkout", "--no-track", "-B", branch, "origin/" + sourceBranch);
+        exec(repoDir, "git", "checkout", "--no-track", "-B", branch, "origin/" + sourceBranch, "--");
         dropForeignUpstream(repoDir, branch, true);
         log.info("  Created fresh branch {} from origin/{} in {}", branch, sourceBranch, repoDir.getFileName());
     }
