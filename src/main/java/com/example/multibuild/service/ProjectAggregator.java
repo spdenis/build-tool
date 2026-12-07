@@ -33,6 +33,11 @@ public class ProjectAggregator {
         for (Path dir : repoDirs) {
             RepositoryProject project = parser.parse(dir);
             log.info("Parsed {}: {} module(s)", project.getName(), project.getModules().size());
+            if (project.getModules().isEmpty() && com.example.multibuild.buildsystem.BuildSystem.hasBuildFile(dir)) {
+                // no module means no edge from or to the repo: the build order silently loses it
+                log.warn("{} has a build file but no module was found — it gets no place in the dependency graph"
+                        + " (a Gradle build declaring no group? see gradle.group.pattern)", project.getName());
+            }
             projects.add(project);
         }
         return projects;

@@ -64,6 +64,80 @@ class ExternalVersionTest {
     }
 
     @Test
+    void derivedGroup_patternPlaceholdersAndPerRepoOverride() {
+        Path repo = workspace.resolve("repo-x");
+        ExternalVersion e = new ExternalVersion(true, "version", BRANCH);
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of())).isNull();
+
+        e.setGroupPattern("com.acme.{rootProject}.{repo}.{project}");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of())).isEqualTo("com.acme.main1.repo-x.artifact1");
+
+        // the convention plugin's rule: prefix + gradle.properties appId and projectName + rootProject.name
+        e.setGroupPattern("com.acme.{appId}.{projectName}.{rootProject}");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42", "projectName", "billing")))
+                .isEqualTo("com.acme.app42.billing.main1");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42"))).as("missing property").isNull();
+
+        RepoConfig config = new RepoConfig();
+        config.setGroup("com.override");
+        e.register(Map.of(repo, config));
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of())).isEqualTo("com.override");
+    }
+
+    // Neither version nor group in the repos (both set by the convention plugin): the group derived from the
+    // pattern keeps the modules — and so the cross-repo graph — and the parent's catalog import is still updated.
+    @Test
+    void noGroupDeclared_derivedGroupKeepsModulesAndCatalogImportUpdate() {
+        Path parent = workspace.resolve("parent");
+        write(parent.resolve("settings.gradle.kts"), """
+                pluginManagement { includeBuild("build-logic") }
+                rootProject.name = "parent"
+                include("bom")
+                """);
+        write(parent.resolve("build-logic/settings.gradle.kts"), "");
+        write(parent.resolve("build-logic/build.gradle.kts"), "plugins { `kotlin-dsl`\n `maven-publish` }\n");
+        write(parent.resolve("build-logic/src/main/kotlin/parent.bom-conventions.gradle.kts"), "plugins { java }\n");
+        write(parent.resolve("bom/build.gradle.kts"), "plugins { `java-platform`\n `maven-publish` }\n");
+        Path child = workspace.resolve("child");
+        write(child.resolve("settings.gradle.kts"), """
+                dependencyResolutionManagement {
+                    versionCatalogs { create("parentLibs") { from("com.dummy.app42.billing.parent:parent-catalog:1.0.1") } }
+                }
+                rootProject.name = "child"
+                include("app")
+                """);
+        write(child.resolve("app/build.gradle.kts"), """
+                plugins { `java-library` }
+                dependencies { api(platform("com.dummy.app42.billing.parent:bom:1.0.1")) }
+                """);
+
+        GradleParser plain = new GradleParser();
+        plain.setExternalVersion(external);
+        assertThat(plain.parse(parent).getModules()).as("no group → skipped").isEmpty();
+
+        write(parent.resolve("gradle.properties"), "appId=app42\nprojectName=billing\n");
+        write(child.resolve("gradle.properties"), "appId=app42\nprojectName=billing\n");
+        external.setGroupPattern("com.dummy.{appId}.{projectName}.{rootProject}");
+        GradleParser parser = new GradleParser();
+        parser.setExternalVersion(external);
+        List<Module> parentModules = parser.parse(parent).getModules();
+        assertThat(parentModules).extracting(m -> m.getArtifact().toString())
+                .containsExactly(new com.example.multibuild.model.Artifact("com.dummy.app42.billing.parent", "bom", "feature-abc-SNAPSHOT").toString());
+        com.example.multibuild.graph.DependencyGraph<Path> graph =
+                new com.example.multibuild.service.ProjectAggregator(parser).buildGraph(
+                        new com.example.multibuild.service.ProjectAggregator(parser).aggregate(List.of(parent, child)));
+        assertThat(graph.topologicalLayers()).containsExactly(List.of(parent), List.of(child));
+
+        Map<String, String> versionByKey = new HashMap<>();
+        parentModules.forEach(m -> versionByKey.put(m.getArtifact().key(), m.getArtifact().getVersion()));
+        GradleDependencyUpdater updater = new GradleDependencyUpdater();
+        updater.setExternalVersion(external);
+        assertThat(updater.update(List.of(child), versionByKey)).containsExactly(child);
+        assertThat(read(child.resolve("settings.gradle.kts")))
+                .contains("from(\"com.dummy.app42.billing.parent:parent-catalog:feature-abc-SNAPSHOT\")");
+    }
+
+    @Test
     void filesDeclaringVersion_rootAndProjects() {
         Path repo = workspace.resolve("r");
         write(repo.resolve("settings.gradle"), "rootProject.name = 'r'\ninclude 'core'\ninclude 'web'\n");

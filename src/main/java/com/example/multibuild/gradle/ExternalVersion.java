@@ -21,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 //     (the version Lightspeed derives from the branch when no -P is given);
 //   - release:  the release version (the tag name), computed by ReleaseService from the latest release.
 // A repo's "versionSource" in repos.json overrides the global setting: "property" (external) or "file".
+// The group may be set by the convention plugin as well: a build declaring none gets the group derived from
+// gradle.group.pattern, or the repo's "group" in repos.json (see derivedGroup).
 // Maven repos are never external. The build service plays no part: a Lightspeed repo is external too (its pipeline
 // sets the version from the branch / tag), also when build.service.force=local builds it locally with -P.
 @Component
@@ -42,6 +44,16 @@ public class ExternalVersion {
     @Value("${integration.branch:}")
     private String integrationBranch = "";
 
+    // Group of a Gradle build declaring none, e.g. com.acme.{appId}.{projectName}.{rootProject}. Placeholders:
+    // {rootProject} (rootProject.name), {repo} (the repo's directory name), {project} (the Gradle project's name);
+    // any other {key} is the Gradle property key (the project's gradle.properties, then the root's).
+    // Blank = no derived group.
+    @Value("${gradle.group.pattern:}")
+    private String groupPattern = "";
+
+    // "group" of repos.json, by repo directory.
+    private final Map<Path, String> groupOverrides = new ConcurrentHashMap<>();
+
     // versionSource overrides of repos.json, by repo directory, for callers without the repo's config.
     private final Map<Path, VersionSource> overrides = new ConcurrentHashMap<>();
 
@@ -60,6 +72,9 @@ public class ExternalVersion {
             if (config != null && config.getVersionSource() != null) {
                 overrides.put(key(dir), config.getVersionSource());
             }
+            if (config != null && config.getGroup() != null && !config.getGroup().isBlank()) {
+                groupOverrides.put(key(dir), config.getGroup().trim());
+            }
         });
     }
 
@@ -76,6 +91,41 @@ public class ExternalVersion {
     private boolean isExternal(Path repoDir, VersionSource source) {
         if (BuildSystem.detect(repoDir) != BuildSystem.GRADLE) return false;
         return source != null ? source == VersionSource.PROPERTY : enabled;
+    }
+
+    // The group of a project of a Gradle build declaring none: the repo's "group" in repos.json, else
+    // gradle.group.pattern; null when neither is set or a property of the pattern is missing.
+    public String derivedGroup(Path repoDir, String rootProjectName, String projectName, Map<String, String> properties) {
+        String override = groupOverrides.get(key(repoDir));
+        if (override != null) return override;
+        if (groupPattern == null || groupPattern.isBlank()) return null;
+        java.util.regex.Matcher m = PLACEHOLDER.matcher(groupPattern.trim());
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String name = m.group(1);
+            String value = switch (name) {
+                case "rootProject" -> rootProjectName;
+                case "repo" -> repoDir.getFileName().toString();
+                case "project" -> projectName;
+                default -> properties != null ? properties.get(name) : null;
+            };
+            if (value == null || value.isBlank()) {
+                org.slf4j.LoggerFactory.getLogger(ExternalVersion.class).warn(
+                        "No group for {} in {}: property '{}' of gradle.group.pattern is not set in gradle.properties",
+                        projectName, repoDir.getFileName(), name);
+                return null;
+            }
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(value.trim()));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static final java.util.regex.Pattern PLACEHOLDER = java.util.regex.Pattern.compile("\\{([^{}]+)}");
+
+    // For tests.
+    public void setGroupPattern(String groupPattern) {
+        this.groupPattern = groupPattern;
     }
 
     // The snapshot version of the integration branch.

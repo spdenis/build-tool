@@ -19,6 +19,8 @@ public class RepoConfig {
     private VersionSource versionSource;
     // Release of an externally versioned Gradle repo: "minor" or "major", overriding release.bump.
     private ReleaseBump releaseBump;
+    // Gradle only: the group of a build declaring none (set by a convention plugin), overriding gradle.group.pattern.
+    private String group;
     // Artifact coordinates (groupId:artifactId) to poll in the Maven release repo after a release build.
     // Required for repos without pom.xml / Gradle build; ignored for repos that have one (modules are discovered automatically).
     private List<String> releaseArtifacts;
@@ -69,6 +71,9 @@ public class RepoConfig {
 
     public VersionSource getVersionSource() { return versionSource; }
     public void setVersionSource(VersionSource versionSource) { this.versionSource = versionSource; }
+
+    public String getGroup() { return group; }
+    public void setGroup(String group) { this.group = group; }
 
     public ReleaseBump getReleaseBump() { return releaseBump; }
     public void setReleaseBump(ReleaseBump releaseBump) { this.releaseBump = releaseBump; }

@@ -56,8 +56,18 @@ public class GradleDependencyUpdater implements DependencyUpdater {
             "(?:providers\\.gradleProperty|(?:find)?[Pp]roperty)\\(\\s*[\"']([^\"']+)[\"']\\s*\\)"
                     + "|(?:settings\\.)?extra\\[\\s*[\"']([^\"']+)[\"']\\s*\\]";
 
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
+
     @Override
     public Set<Path> update(List<Path> repoRoots, Map<String, String> versionByKey) {
+        // modules of builds declaring no version / group (convention plugin) need the derived ones
+        GradleParser parser = new GradleParser();
+        parser.setExternalVersion(externalVersion);
         Set<Path> modified = new LinkedHashSet<>();
         Map<Path, Map<String, String>> publishedByWorkspace = new HashMap<>();
         for (Path repoRoot : repoRoots) {
@@ -65,7 +75,7 @@ public class GradleDependencyUpdater implements DependencyUpdater {
                 Map<String, String> versions = new HashMap<>(versionByKey);
                 Path workspace = repoRoot.toAbsolutePath().getParent();
                 if (workspace != null) {
-                    publishedByWorkspace.computeIfAbsent(workspace, w -> publishedBuildLogic(w, versionByKey))
+                    publishedByWorkspace.computeIfAbsent(workspace, w -> publishedBuildLogic(w, versionByKey, parser))
                             .forEach(versions::putIfAbsent);
                 }
                 if (new RepoUpdate(repoRoot, versions).run()) modified.add(repoRoot);
@@ -78,7 +88,7 @@ public class GradleDependencyUpdater implements DependencyUpdater {
 
     // Plugin markers and catalogs published by the Gradle repos of a workspace → the new version of the modules
     // of the repo publishing them (only repos with an in-scope module).
-    static Map<String, String> publishedBuildLogic(Path workspace, Map<String, String> versionByKey) {
+    static Map<String, String> publishedBuildLogic(Path workspace, Map<String, String> versionByKey, GradleParser parser) {
         Map<String, String> result = new LinkedHashMap<>();
         List<Path> repos;
         try (Stream<Path> s = Files.list(workspace)) {
@@ -86,14 +96,17 @@ public class GradleDependencyUpdater implements DependencyUpdater {
         } catch (IOException e) {
             return result;
         }
-        GradleParser parser = new GradleParser();
         for (Path repo : repos) {
             if (!Files.isDirectory(repo.resolve("build-logic")) || BuildSystem.detect(repo) != BuildSystem.GRADLE) continue;
             String version = null;
+            String moduleGroup = null;
             try {
                 for (Module m : parser.parse(repo).getModules()) {
                     version = versionByKey.get(m.getArtifact().key());
-                    if (version != null) break;
+                    if (version != null) {
+                        moduleGroup = m.getArtifact().getGroupId();
+                        break;
+                    }
                 }
             } catch (RuntimeException e) {
                 log.debug("Cannot parse {}: {}", repo, e.getMessage());
@@ -101,6 +114,7 @@ public class GradleDependencyUpdater implements DependencyUpdater {
             if (version == null) continue;
             for (String id : ConventionPlugins.load(repo).byId.keySet()) result.put(id + ":" + id + ".gradle.plugin", version);
             String group = GradleProperties.read(repo.resolve(GradleProperties.FILE_NAME)).get("group");
+            if (group == null) group = moduleGroup;   // set by a convention plugin: the (derived) group of its modules
             String root = ParentBuildLogic.rootName(ParentBuildLogic.readOrNull(ParentBuildLogic.settingsFile(repo)));
             if (group != null && root != null) result.put(group + ":" + root + ParentBuildLogic.CATALOG_SUFFIX, version);
         }

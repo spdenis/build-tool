@@ -118,13 +118,16 @@ public class GradleParser implements ProjectParser {
             Map<String, String> props = GradlePropertyResolver.projectProperties(build, project);
             String group = firstNonNull(script != null ? GradleDeclarations.group(script, own) : null,
                     sharedGroup, props.get("group"));
+            // set by a convention plugin: derived (gradle.group.pattern / repos.json "group")
+            if (group == null) group = externalVersion.derivedGroup(repoDir, build.rootName, project.name(), props);
             String version = externalModuleVersion != null ? externalModuleVersion
                     : firstNonNull(script != null ? GradleDeclarations.version(script, own) : null,
                             sharedVersion, props.get("version"));
             String artifactId = script != null ? GradleDeclarations.artifactId(script) : null;
             if (artifactId == null) artifactId = project.name();
             if (group == null) {
-                log.warn("Skipping Gradle project {} in {}: no group declared", project.path(), repoDir.getFileName());
+                log.warn("Skipping Gradle project {} in {}: no group declared (set gradle.group.pattern or the repo's"
+                        + " \"group\" in repos.json when a convention plugin sets it)", project.path(), repoDir.getFileName());
                 continue;
             }
 
