@@ -77,6 +77,9 @@ class ExternalVersionTest {
         assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42", "projectName", "billing")))
                 .isEqualTo("com.acme.app42.billing.main1");
         assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42"))).as("missing property").isNull();
+        e.setGroupPattern("com.acme.{appId}.{projectName}.{rootProject.name}");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42", "projectName", "billing")))
+                .isEqualTo("com.acme.app42.billing.main1");
 
         RepoConfig config = new RepoConfig();
         config.setGroup("com.override");
@@ -117,7 +120,7 @@ class ExternalVersionTest {
 
         write(parent.resolve("gradle.properties"), "appId=app42\nprojectName=billing\n");
         write(child.resolve("gradle.properties"), "appId=app42\nprojectName=billing\n");
-        external.setGroupPattern("com.dummy.{appId}.{projectName}.{rootProject}");
+        external.setGroupPattern("com.dummy.{appId}.{projectName}.{rootProject.name}");
         GradleParser parser = new GradleParser();
         parser.setExternalVersion(external);
         List<Module> parentModules = parser.parse(parent).getModules();
@@ -135,6 +138,27 @@ class ExternalVersionTest {
         assertThat(updater.update(List.of(child), versionByKey)).containsExactly(child);
         assertThat(read(child.resolve("settings.gradle.kts")))
                 .contains("from(\"com.dummy.app42.billing.parent:parent-catalog:feature-abc-SNAPSHOT\")");
+    }
+
+    // Any placeholder: gradle.properties first, then a literal assignment in settings.gradle(.kts).
+    @Test
+    void derivedGroup_placeholdersFromGradlePropertiesOrSettings() {
+        Path repo = workspace.resolve("repo-y");
+        write(repo.resolve("settings.gradle.kts"), """
+                pluginManagement { includeBuild("build-logic") }
+                rootProject.name = "main1"
+                val appId = "fromSettings"
+                extra["projectName"] = "billing"
+                include("artifact1")
+                """);
+        ExternalVersion e = new ExternalVersion(true, "version", BRANCH);
+        e.setGroupPattern("com.acme.{appId}.{projectName}.{rootProject.name}");
+
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of())).isEqualTo("com.acme.fromSettings.billing.main1");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of("appId", "app42")))
+                .as("gradle.properties wins").isEqualTo("com.acme.app42.billing.main1");
+        e.setGroupPattern("com.acme.{missing}");
+        assertThat(e.derivedGroup(repo, "main1", "artifact1", Map.of())).isNull();
     }
 
     @Test

@@ -44,10 +44,11 @@ public class ExternalVersion {
     @Value("${integration.branch:}")
     private String integrationBranch = "";
 
-    // Group of a Gradle build declaring none, e.g. com.acme.{appId}.{projectName}.{rootProject}. Placeholders:
-    // {rootProject} (rootProject.name), {repo} (the repo's directory name), {project} (the Gradle project's name);
-    // any other {key} is the Gradle property key (the project's gradle.properties, then the root's).
-    // Blank = no derived group.
+    // Group of a Gradle build declaring none, e.g. com.acme.{appId}.{projectName}.{rootProject.name}. A placeholder
+    // {key} is looked up in gradle.properties (the project's, then the root's), then in settings.gradle(.kts) as a
+    // literal assignment (key = "value", e.g. rootProject.name = "main1"; also extra["key"] = "value").
+    // Also available: {rootProject} (rootProject.name), {repo} (the repo's directory name), {project} (the Gradle
+    // project's name), unless gradle.properties defines them. Blank = no derived group.
     @Value("${gradle.group.pattern:}")
     private String groupPattern = "";
 
@@ -103,16 +104,20 @@ public class ExternalVersion {
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             String name = m.group(1);
-            String value = switch (name) {
-                case "rootProject" -> rootProjectName;
-                case "repo" -> repoDir.getFileName().toString();
-                case "project" -> projectName;
-                default -> properties != null ? properties.get(name) : null;
-            };
+            String value = properties != null ? properties.get(name) : null;
+            if (value == null || value.isBlank()) value = settingsValue(repoDir, name);
+            if (value == null || value.isBlank()) {
+                value = switch (name) {
+                    case "rootProject", "rootProject.name" -> rootProjectName;
+                    case "repo" -> repoDir.getFileName().toString();
+                    case "project" -> projectName;
+                    default -> null;
+                };
+            }
             if (value == null || value.isBlank()) {
                 org.slf4j.LoggerFactory.getLogger(ExternalVersion.class).warn(
-                        "No group for {} in {}: property '{}' of gradle.group.pattern is not set in gradle.properties",
-                        projectName, repoDir.getFileName(), name);
+                        "No group for {} in {}: '{}' of gradle.group.pattern is set neither in gradle.properties nor"
+                                + " in settings.gradle(.kts)", projectName, repoDir.getFileName(), name);
                 return null;
             }
             m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(value.trim()));
@@ -122,6 +127,27 @@ public class ExternalVersion {
     }
 
     private static final java.util.regex.Pattern PLACEHOLDER = java.util.regex.Pattern.compile("\\{([^{}]+)}");
+
+    // A literal assignment of key in the repo's settings script: `key = "value"` (also `val key = ...`) or
+    // `extra["key"] = "value"`; null when absent or not a literal.
+    static String settingsValue(Path repoDir, String key) {
+        for (String name : List.of("settings.gradle.kts", "settings.gradle")) {
+            Path file = repoDir.resolve(name);
+            if (!java.nio.file.Files.isRegularFile(file)) continue;
+            String text;
+            try {
+                text = java.nio.file.Files.readString(file);
+            } catch (java.io.IOException e) {
+                return null;
+            }
+            String k = java.util.regex.Pattern.quote(key);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "(?m)^[ \\t]*(?:(?:val|var|def)\\s+)?(?:" + k + "|(?:settings\\.)?extra\\[\\s*[\"']" + k
+                            + "[\"']\\s*])\\s*(?::\\s*String\\s*)?=\\s*[\"']([^\"'$\\n]*)[\"']").matcher(text);
+            if (m.find()) return m.group(1);
+        }
+        return null;
+    }
 
     // For tests.
     public void setGroupPattern(String groupPattern) {
