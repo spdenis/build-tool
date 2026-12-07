@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import com.example.multibuild.gradle.ExternalVersion;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.http.*;
@@ -34,6 +35,13 @@ public class TeamCityBuildService implements BuildService {
     @Value("${integration.branch:}")
     private String integrationBranch;
 
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
+
     private final TeamCityProperties props;
     private final ObjectMapper objectMapper;
     private final RestTemplate restTemplate;
@@ -58,7 +66,7 @@ public class TeamCityBuildService implements BuildService {
         Set<Path> overallSucceeded = new LinkedHashSet<>();
 
         for (List<Path> layer : layers) {
-            record QueuedBuild(String buildId, String configId, Path repoRoot, String branch) {}
+            record QueuedBuild(String buildId, String configId, Path repoRoot, String branch, Map<String, String> params) {}
 
             List<Path> repos = layer.stream()
                     .filter(p -> !completedRepoNames.contains(p.getFileName().toString()))
@@ -70,17 +78,21 @@ public class TeamCityBuildService implements BuildService {
                 Artifact representative = representativeByRepo.get(repoRoot);
                 String configId = resolveConfigId(representative, repoConfigs.get(repoRoot));
                 String branch = buildBranchByRepo.getOrDefault(repoRoot, integrationBranch);
-                log.info("Triggering TeamCity build config {} for {} on branch/tag {}",
-                        configId, repoRoot.getFileName(), branch);
-                String buildId = triggerBuild(configId, branch);
+                // an externally versioned Gradle repo gets its version as a build parameter (→ -P<property>)
+                Map<String, String> params = externalVersion.isExternal(repoRoot, repoConfigs.get(repoRoot))
+                        ? Map.of(externalVersion.teamCityParameter(), externalVersion.buildVersion(repoRoot, buildBranchByRepo))
+                        : Map.of();
+                log.info("Triggering TeamCity build config {} for {} on branch/tag {}{}",
+                        configId, repoRoot.getFileName(), branch, params.isEmpty() ? "" : " with " + params);
+                String buildId = triggerBuild(configId, branch, null, params);
                 log.info("Build queued: id={} repo={}", buildId, repoRoot.getFileName());
-                queued.add(new QueuedBuild(buildId, configId, repoRoot, branch));
+                queued.add(new QueuedBuild(buildId, configId, repoRoot, branch, params));
             }
 
             List<String> failures = new ArrayList<>();
             for (QueuedBuild b : queued) {
                 try {
-                    waitForCompletionWithRetry(b.buildId(), b.configId(), b.repoRoot(), b.branch());
+                    waitForCompletionWithRetry(b.buildId(), b.configId(), b.repoRoot(), b.branch(), b.params());
                     onRepoComplete.accept(b.repoRoot(), null);
                     overallSucceeded.add(b.repoRoot());
                 } catch (RuntimeException e) {
@@ -101,7 +113,8 @@ public class TeamCityBuildService implements BuildService {
         }
     }
 
-    private void waitForCompletionWithRetry(String buildId, String configId, Path repoRoot, String branch) {
+    private void waitForCompletionWithRetry(String buildId, String configId, Path repoRoot, String branch,
+                                            Map<String, String> params) {
         int maxAttempts = props.getMaxRetries() + 1;
         String repoName = repoRoot.getFileName().toString();
         String currentBuildId = buildId;
@@ -129,7 +142,7 @@ public class TeamCityBuildService implements BuildService {
                     log.info("  [TC] Retriggering build config {} for {} (attempt {}) — no alternative agent found, letting TC decide",
                             configId, repoName, attempt + 1);
                 }
-                currentBuildId = triggerBuild(configId, branch, alternativeAgentId);
+                currentBuildId = triggerBuild(configId, branch, alternativeAgentId, params);
                 log.info("  [TC] Retry build queued: id={} repo={}", currentBuildId, repoName);
             }
         }
@@ -199,11 +212,8 @@ public class TeamCityBuildService implements BuildService {
         throw new RuntimeException("Cannot resolve TeamCity config ID: no RepoConfig and no artifacts found for repo");
     }
 
-    private String triggerBuild(String configId, String branchName) {
-        return triggerBuild(configId, branchName, null);
-    }
-
-    private String triggerBuild(String configId, String branchName, Integer pinnedAgentId) {
+    private String triggerBuild(String configId, String branchName, Integer pinnedAgentId,
+                                Map<String, String> extraParams) {
         if (props.getUrl().isBlank()) {
             throw new RuntimeException("TeamCity is not configured: set teamcity.url and teamcity.token");
         }
@@ -219,6 +229,7 @@ public class TeamCityBuildService implements BuildService {
             List<Map<String, String>> buildProps = new ArrayList<>();
             buildProps.add(Map.of("name", "system.skipTests", "value", "true"));
             props.getBuildParameters().forEach((k, v) -> buildProps.add(Map.of("name", k, "value", v)));
+            extraParams.forEach((k, v) -> buildProps.add(Map.of("name", k, "value", v)));
             payload.put("properties", Map.of("property", buildProps));
             String body = objectMapper.writeValueAsString(payload);
 

@@ -1,6 +1,7 @@
 package com.example.multibuild.build;
 
 import com.example.multibuild.buildsystem.BuildSystem;
+import com.example.multibuild.gradle.ExternalVersion;
 import com.example.multibuild.model.Artifact;
 import com.example.multibuild.model.Module;
 import com.example.multibuild.model.RepoConfig;
@@ -53,6 +54,13 @@ public class LocalBuildService implements BuildService {
 
     private Path skipTestsInitScript;
 
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
+
     @Override
     public void buildAll(List<List<Path>> layers, Map<Artifact, Module> moduleMap,
                          Map<Path, RepoConfig> repoConfigs, Set<String> completedRepoNames,
@@ -81,7 +89,7 @@ public class LocalBuildService implements BuildService {
                 layerFailures = new ArrayList<>();
                 Path repo = repos.get(0);
                 try {
-                    buildRepo(repo);
+                    buildRepo(repo, repoConfigs.get(repo), buildBranchByRepo);
                     onRepoComplete.accept(repo, null);
                     layerSucceeded.add(repo);
                 } catch (RuntimeException e) {
@@ -96,7 +104,7 @@ public class LocalBuildService implements BuildService {
                 List<CompletableFuture<Void>> futures = repos.stream()
                         .map(repo -> CompletableFuture.runAsync(() -> {
                             try {
-                                buildRepo(repo);
+                                buildRepo(repo, repoConfigs.get(repo), buildBranchByRepo);
                                 onRepoComplete.accept(repo, null);
                                 concurrentSucceeded.add(repo);
                             } catch (RuntimeException e) {
@@ -126,9 +134,10 @@ public class LocalBuildService implements BuildService {
         return String.format("%d:%02d", s / 60, s % 60);
     }
 
-    private void buildRepo(Path repoRoot) {
+    private void buildRepo(Path repoRoot, RepoConfig config, Map<Path, String> buildBranchByRepo) {
         log.info("  [LOCAL] Building {}", repoRoot.getFileName());
-        List<String> cmd = command(repoRoot);
+        List<String> cmd = command(repoRoot,
+                externalVersion.isExternal(repoRoot, config) ? externalVersion.buildVersion(repoRoot, buildBranchByRepo) : null);
         String tool = BuildSystem.detect(repoRoot) == BuildSystem.GRADLE ? "Gradle" : "Maven";
         try {
             run(repoRoot, cmd, tool);
@@ -142,6 +151,11 @@ public class LocalBuildService implements BuildService {
 
     // Command line used to build the repo.
     List<String> command(Path repoRoot) {
+        return command(repoRoot, null);
+    }
+
+    // externalVersion: the version of an externally versioned Gradle repo, passed as -P<gradle.version.property>.
+    List<String> command(Path repoRoot, String externalVersionValue) {
         boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
         List<String> cmd = new ArrayList<>();
         if (BuildSystem.detect(repoRoot) == BuildSystem.GRADLE) {
@@ -154,6 +168,7 @@ public class LocalBuildService implements BuildService {
                 cmd.add(isWindows ? "gradle.bat" : "gradle");
             }
             cmd.addAll(Arrays.asList(gradleTasks.trim().split("\\s+")));
+            if (externalVersionValue != null) cmd.addAll(externalVersion.gradleArgs(externalVersionValue));
             if (skipTests) {
                 cmd.add("-I");
                 cmd.add(skipTestsInitScript().toString());

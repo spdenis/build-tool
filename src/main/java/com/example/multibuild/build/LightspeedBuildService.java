@@ -2,6 +2,7 @@ package com.example.multibuild.build;
 
 import com.example.multibuild.buildsystem.BuildSystem;
 import com.example.multibuild.git.GitService;
+import com.example.multibuild.gradle.ExternalVersion;
 import com.example.multibuild.gradle.GradleProperties;
 import com.example.multibuild.maven.XmlUtils;
 import com.example.multibuild.model.Artifact;
@@ -47,6 +48,13 @@ public class LightspeedBuildService implements BuildService {
 
     @Value("${integration.branch:}")
     private String integrationBranch;
+
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
 
     private final LightspeedProperties props;
     private final GitService gitService;
@@ -182,7 +190,10 @@ public class LightspeedBuildService implements BuildService {
             }
             // POM carries bare version (e.g. 1.0.1-SNAPSHOT); the pipeline publishes
             // under the full version (e.g. 1.0.1-integration-SNAPSHOT). Poll using that.
-            List<Artifact> pollArtifacts = expandVersions(artifacts);
+            // An externally versioned Gradle repo has no version: the pipeline derives <branch>-SNAPSHOT from the
+            // branch, the version its modules already carry.
+            List<Artifact> pollArtifacts = externalVersion.isExternal(repoRoot, repoConfig)
+                    ? artifacts : expandVersions(artifacts);
             log.info("Triggering and polling Maven snapshots for {} artifact(s) in {} (version {})",
                     pollArtifacts.size(), repoRoot.getFileName(),
                     pollArtifacts.isEmpty() ? "?" : pollArtifacts.get(0).getVersion());

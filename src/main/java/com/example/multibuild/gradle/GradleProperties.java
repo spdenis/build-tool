@@ -50,6 +50,47 @@ public final class GradleProperties {
         }
     }
 
+    // Removes every key entry (with its continuation lines). Returns true when the file changed.
+    public static boolean remove(Path file, String key) {
+        if (!Files.isRegularFile(file)) return false;
+        try {
+            String original = Files.readString(file, StandardCharsets.UTF_8);
+            String updated = remove(original, key);
+            if (updated.equals(original)) return false;
+            Files.writeString(file, updated, StandardCharsets.UTF_8);
+            return true;
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to write " + file, e);
+        }
+    }
+
+    static String remove(String content, String key) {
+        Pattern entry = Pattern.compile("^\\uFEFF?[ \\t\\f]*" + Pattern.quote(key) + "(?:[ \\t\\f]*[=:]|[ \\t\\f]+|$).*");
+        Matcher eolMatcher = Pattern.compile("\r\n|\r|\n").matcher(content);
+        StringBuilder out = new StringBuilder();
+        int from = 0;
+        boolean continuation = false;
+        while (true) {
+            boolean found = eolMatcher.find();
+            int end = found ? eolMatcher.start() : content.length();
+            String line = content.substring(from, end);
+            String eol = found ? eolMatcher.group() : "";
+            boolean drop = continuation || entry.matcher(line).matches();
+            // a line ending with an odd number of backslashes continues on the next one
+            continuation = drop && endsWithOddBackslashes(line);
+            if (!drop) out.append(line).append(eol);
+            if (!found) break;
+            from = eolMatcher.end();
+        }
+        return out.toString();
+    }
+
+    private static boolean endsWithOddBackslashes(String line) {
+        int n = 0;
+        for (int i = line.length() - 1; i >= 0 && line.charAt(i) == '\\'; i--) n++;
+        return n % 2 == 1;
+    }
+
     // The entry is found whatever its separator ("k=v", "k: v", "k v") and the file's line endings (LF / CRLF / CR,
     // leading byte order mark); a new entry uses the file's line ending.
     static String set(String content, String key, String value) {

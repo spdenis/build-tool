@@ -15,6 +15,10 @@ public class RepoConfig {
     private String teamcityReleaseConfigId;
     private boolean dryRun;
     private boolean preserveVersion;
+    // Gradle only: where the version comes from, overriding gradle.version.external ("property" or "file").
+    private VersionSource versionSource;
+    // Release of an externally versioned Gradle repo: "minor" or "major", overriding release.bump.
+    private ReleaseBump releaseBump;
     // Artifact coordinates (groupId:artifactId) to poll in the Maven release repo after a release build.
     // Required for repos without pom.xml / Gradle build; ignored for repos that have one (modules are discovered automatically).
     private List<String> releaseArtifacts;
@@ -62,6 +66,12 @@ public class RepoConfig {
 
     public boolean isPreserveVersion() { return preserveVersion; }
     public void setPreserveVersion(boolean preserveVersion) { this.preserveVersion = preserveVersion; }
+
+    public VersionSource getVersionSource() { return versionSource; }
+    public void setVersionSource(VersionSource versionSource) { this.versionSource = versionSource; }
+
+    public ReleaseBump getReleaseBump() { return releaseBump; }
+    public void setReleaseBump(ReleaseBump releaseBump) { this.releaseBump = releaseBump; }
 
     public List<String> getReleaseArtifacts() { return releaseArtifacts != null ? releaseArtifacts : List.of(); }
     public void setReleaseArtifacts(List<String> releaseArtifacts) { this.releaseArtifacts = releaseArtifacts; }

@@ -33,13 +33,18 @@ class BuildServiceForceTest {
         assertThat(repos).extracting(RepoConfig::getBuildService).containsExactly(BuildServiceType.LIGHTSPEED, null);
     }
 
-    // The services' default: build.service.force when set, else build.service.
+    // The services' default: build.service.force when set, else build.service, else local; blank counts as unset.
     static class Holder {
-        @org.springframework.beans.factory.annotation.Value("${build.service.force:${build.service:LOCAL}}")
-        String value;
+        BuildServiceType value;
+
+        @org.springframework.beans.factory.annotation.Autowired
+        void set(@org.springframework.beans.factory.annotation.Value("${build.service.force:}") String force,
+                 @org.springframework.beans.factory.annotation.Value("${build.service:}") String service) {
+            value = BuildServiceType.defaultOf(force, service);
+        }
     }
 
-    private static String resolve(Map<String, Object> props) {
+    private static BuildServiceType resolve(Map<String, Object> props) {
         try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
             ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("t", props));
             ctx.register(Holder.class);
@@ -49,9 +54,13 @@ class BuildServiceForceTest {
     }
 
     @Test
-    void defaultService_prefersForce() {
-        assertThat(resolve(Map.of("build.service", "lightspeed", "build.service.force", "local"))).isEqualTo("local");
-        assertThat(resolve(Map.of("build.service", "lightspeed"))).isEqualTo("lightspeed");
-        assertThat(resolve(Map.of())).isEqualTo("LOCAL");
+    void defaultService_prefersForce_andBlankFallsThrough() {
+        assertThat(resolve(Map.of("build.service", "lightspeed", "build.service.force", "local"))).isEqualTo(BuildServiceType.LOCAL);
+        assertThat(resolve(Map.of("build.service", "lightspeed"))).isEqualTo(BuildServiceType.LIGHTSPEED);
+        assertThat(resolve(Map.of())).isEqualTo(BuildServiceType.LOCAL);
+        // `build.service.force=` used to resolve to null
+        assertThat(resolve(Map.of("build.service", "local", "build.service.force", ""))).isEqualTo(BuildServiceType.LOCAL);
+        assertThat(resolve(Map.of("build.service", "lightspeed", "build.service.force", " "))).isEqualTo(BuildServiceType.LIGHTSPEED);
+        assertThat(resolve(Map.of("build.service", ""))).isEqualTo(BuildServiceType.LOCAL);
     }
 }

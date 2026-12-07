@@ -139,6 +139,48 @@ class MultiBuildFunctionalTest {
     }
 
     @Test
+    void branch_newBranch_branchOnly_omitsNumericPart() throws Exception {
+        ReflectionTestUtils.setField(branchService, "branchOnly", true);
+        Path remote = initRemoteRepo("repo-a");
+        Path work = workPath("repo-a");
+        gitService.cloneRepo(remote.toUri().toString(), work);
+
+        branchService.apply(work, "main", new RepoConfig());
+
+        assertThat(pomVersionUpdater.getRootVersion(work)).isEqualTo(INTEGRATION_BRANCH + "-SNAPSHOT");
+    }
+
+    @Test
+    void branch_newBranch_branchOnly_lightspeedKeepsBareNumericSnapshot() throws Exception {
+        ReflectionTestUtils.setField(branchService, "branchOnly", true);
+        Path remote = initRemoteRepo("repo-a");
+        Path work = workPath("repo-a");
+        gitService.cloneRepo(remote.toUri().toString(), work);
+        RepoConfig config = new RepoConfig();
+        config.setBuildService(BuildServiceType.LIGHTSPEED);
+
+        branchService.apply(work, "main", config);
+
+        assertThat(pomVersionUpdater.getRootVersion(work)).isEqualTo("1.0.0-SNAPSHOT");
+    }
+
+    @Test
+    void validateVersions_branchOnly_rejectsNumberedVersionAndAcceptsBranchOnly() throws Exception {
+        Path remote = initRemoteRepo("repo-a");
+        Path work = workPath("repo-a");
+        gitService.cloneRepo(remote.toUri().toString(), work);
+        branchService.apply(work, "main", new RepoConfig()); // 1.0.0-<branch>-SNAPSHOT
+        Map<Path, RepoConfig> configs = Map.of(work, new RepoConfig());
+
+        ReflectionTestUtils.setField(branchService, "branchOnly", true);
+        assertThatThrownBy(() -> branchService.validateVersions(List.of(work), configs))
+                .hasMessageContaining("expected '" + INTEGRATION_BRANCH + "-SNAPSHOT'");
+
+        pomVersionUpdater.setVersions(work, INTEGRATION_BRANCH + "-SNAPSHOT");
+        branchService.validateVersions(List.of(work), configs);
+    }
+
+    @Test
     void branch_existingBranch_keepsCurrentVersion() throws Exception {
         Path remote = initRemoteRepo("repo-a");
         Path work = workPath("repo-a");

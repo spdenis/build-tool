@@ -16,6 +16,11 @@ public class ResumeState {
 
     private List<RepoEntry> repos = new ArrayList<>();
 
+    // For release builds: release versions computed in Phase 1 for externally versioned Gradle repos, by repo name.
+    // Their build files carry no version, and recomputing from the Maven repository on resume would skip the
+    // versions already released by the interrupted run.
+    private Map<String, String> plannedReleaseVersions = new LinkedHashMap<>();
+
     // Called after every state change so the caller can persist to disk immediately.
     // Not serialized — set at runtime by Main before any build starts.
     @JsonIgnore
@@ -29,6 +34,20 @@ public class ResumeState {
 
     public void setReleasePhase1Complete(boolean b) {
         this.releasePhase1Complete = b;
+        notifyUpdate();
+    }
+
+    public Map<String, String> getPlannedReleaseVersions() { return plannedReleaseVersions; }
+    public void setPlannedReleaseVersions(Map<String, String> v) {
+        this.plannedReleaseVersions = v != null ? new LinkedHashMap<>(v) : new LinkedHashMap<>();
+    }
+
+    public String getPlannedReleaseVersion(Path repoRoot) {
+        return plannedReleaseVersions.get(repoRoot.getFileName().toString());
+    }
+
+    public synchronized void setPlannedReleaseVersion(Path repoRoot, String version) {
+        plannedReleaseVersions.put(repoRoot.getFileName().toString(), version);
         notifyUpdate();
     }
 

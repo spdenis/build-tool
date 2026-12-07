@@ -2,6 +2,7 @@ package com.example.multibuild.service;
 
 import com.example.multibuild.git.GitService;
 import com.example.multibuild.buildsystem.DependencyUpdater;
+import com.example.multibuild.gradle.ExternalVersion;
 import com.example.multibuild.model.Artifact;
 import com.example.multibuild.model.BuildServiceType;
 import com.example.multibuild.model.Module;
@@ -28,9 +29,22 @@ public class DependencyVersionService {
     @Value("${dry.mode:false}")
     private boolean dryMode;
 
-    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos)
-    @Value("${build.service.force:${build.service:LOCAL}}")
+    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos);
+    // blank values fall through, so `build.service.force=` keeps build.service and `build.service=` means local
     private BuildServiceType defaultBuildService;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setDefaultBuildService(@Value("${build.service.force:}") String force,
+                               @Value("${build.service:}") String service) {
+        this.defaultBuildService = BuildServiceType.defaultOf(force, service);
+    }
+
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
 
     private final DependencyUpdater updater;
     private final GitService gitService;
@@ -48,7 +62,8 @@ public class DependencyVersionService {
     // For Lightspeed repos the POM carries a bare version (e.g. 1.0.1-SNAPSHOT), but
     // the artifact that actually lands in the Maven repository is 1.0.1-<branch>-SNAPSHOT
     // because the CI pipeline appends the branch name. Dependencies in other repos must
-    // therefore reference the expanded version, not the bare one.
+    // therefore reference the expanded version, not the bare one. An externally versioned Gradle repo
+    // (see ExternalVersion) is the exception: its modules already carry the full <branch>-SNAPSHOT.
     //
     // builtVersionsByRepo: on resume, maps already-built repo paths to their actual built
     // version (from the state file). These override the current pom version, which may have
@@ -69,8 +84,10 @@ public class DependencyVersionService {
                             // that is what the pom carries; the artifact published to Maven has
                             // -<branch>-SNAPSHOT appended by CI, so we must still expand it.
                             String builtVersion = builtVersionsByRepo.get(m.getRepoRoot());
+                            boolean expand = isLightspeed(config) && !integrationBranch.isBlank()
+                                    && !externalVersion.isExternal(m.getRepoRoot(), config);
                             if (builtVersion != null) {
-                                if (isLightspeed(config) && !integrationBranch.isBlank()) {
+                                if (expand) {
                                     return expandVersion(builtVersion, integrationBranch);
                                 }
                                 return builtVersion;
@@ -78,7 +95,7 @@ public class DependencyVersionService {
                             if (config != null && config.isPreserveVersion()) {
                                 return a.getVersion();
                             }
-                            if (isLightspeed(config) && !integrationBranch.isBlank()) {
+                            if (expand) {
                                 return expandVersion(a.getVersion(), integrationBranch);
                             }
                             return a.getVersion();

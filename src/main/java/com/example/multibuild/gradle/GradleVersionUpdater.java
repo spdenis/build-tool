@@ -16,6 +16,7 @@ import java.util.List;
 // (the layout written by migrate-gradle), falling back to a literal `version = '...'` in the root
 // build script. setVersions rewrites every declaration that carries the current root version:
 // gradle.properties entries and literal `version = ...` lines in any project script.
+// An externally versioned repo (see ExternalVersion) carries no version: its root artifact is the first module.
 @Component
 public class GradleVersionUpdater implements VersionUpdater {
 
@@ -41,10 +42,14 @@ public class GradleVersionUpdater implements VersionUpdater {
     @Override
     public Artifact getRootArtifact(Path repoDir) {
         String version = getRootVersion(repoDir);
-        if (version == null) return null;
         RepositoryProject project = parser.parse(repoDir);
         List<Module> modules = project.getModules();
         if (modules.isEmpty()) return null;
+        if (version == null) {
+            // no declared version: the modules carry the computed one of an externally versioned repo, or "unknown"
+            Artifact first = modules.get(0).getArtifact();
+            return "unknown".equals(first.getVersion()) ? null : first;
+        }
         Artifact a = modules.stream().map(Module::getArtifact)
                 .filter(m -> version.equals(m.getVersion()))
                 .findFirst()

@@ -49,6 +49,18 @@ class LocalBuildServiceTest {
         assertThat(service("/opt/gradle/bin/gradle").command(repo).get(0)).isEqualTo("/opt/gradle/bin/gradle");
     }
 
+    // An externally versioned Gradle repo gets its version as -P<gradle.version.property>; others don't.
+    @Test
+    void externallyVersionedGradleRepo_passesTheVersionProperty() {
+        Path repo = write(tempDir.resolve("g/settings.gradle.kts"), "").getParent();
+        LocalBuildService s = service("");
+        s.setExternalVersion(new com.example.multibuild.gradle.ExternalVersion(true, "projVersion", "feature/x"));
+
+        assertThat(s.command(repo, "feature-x-SNAPSHOT"))
+                .containsExactly("gradle", "clean", "build", "publishToMavenLocal", "-PprojVersion=feature-x-SNAPSHOT");
+        assertThat(s.command(repo)).doesNotContain("-PprojVersion=feature-x-SNAPSHOT");
+    }
+
     // A migrated repo still carrying its pom.xml (migrate.keep.maven) builds with Gradle.
     @Test
     void repoWithPomAndGradleBuild_buildsWithGradle() {

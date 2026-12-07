@@ -91,6 +91,39 @@ public class MavenRepositoryClient {
         return versions;
     }
 
+    /**
+     * Like {@link #releasedVersions}, but fails instead of returning nothing when the repository gives no definite
+     * answer (unreachable, auth failure, 5xx). A missing maven-metadata.xml (404) means no release yet: empty list.
+     * Use where an empty answer would start the versioning over (e.g. 1.0.0).
+     */
+    public List<String> releasedVersionsStrict(String groupId, String artifactId) {
+        String url = mavenRepo.getReleasesUrl().stripTrailing() + "/" +
+                groupPath(groupId) + "/" + artifactId + "/maven-metadata.xml";
+        ResponseEntity<String> resp;
+        try {
+            resp = restTemplate.exchange(URI.create(url), HttpMethod.GET, new HttpEntity<>(mavenHeaders()), String.class);
+        } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
+            return List.of();
+        } catch (Exception e) {
+            throw new RuntimeException("Could not read released versions from " + url + ": " + e.getMessage(), e);
+        }
+        int status = resp.getStatusCode().value();
+        if (status == 404) return List.of();
+        if (status >= 300) throw new RuntimeException("Unexpected status " + status + " from " + url);
+        List<String> versions = new ArrayList<>();
+        String xml = resp.getBody();
+        if (xml == null || xml.isBlank()) return versions;
+        try {
+            NodeList nodes = XmlUtils.parseXml(xml).getElementsByTagName("version");
+            for (int i = 0; i < nodes.getLength(); i++) {
+                versions.add(nodes.item(i).getTextContent().trim());
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Could not parse " + url + ": " + e.getMessage(), e);
+        }
+        return versions;
+    }
+
     public String releasePomUrl(Artifact a) {
         return mavenRepo.getReleasesUrl().stripTrailing() + "/" +
                 groupPath(a.getGroupId()) + "/" + a.getArtifactId() + "/" +

@@ -8,6 +8,7 @@ import com.example.multibuild.model.Module;
 import com.example.multibuild.model.RepositoryProject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -31,6 +32,8 @@ import java.util.Set;
 // A single-project build is always one module. In a multi-project build a subproject is a module when it
 // applies a JVM/publishing plugin (directly or via the root's subprojects/allprojects/configure(...) block), has
 // src/main, or declares dependencies; the root is a module only if it applies such a plugin itself.
+//
+// An externally versioned repo (see ExternalVersion) declares no version: its modules get the computed one.
 @Component
 public class GradleParser implements ProjectParser {
 
@@ -40,12 +43,20 @@ public class GradleParser implements ProjectParser {
             "java", "java-library", "war", "java-platform", "application", "groovy", "scala",
             "maven-publish", "org.jetbrains.kotlin.jvm", "kotlin");
 
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
+
     @Override
     public RepositoryProject parse(Path repoDir) {
         GradleBuild build = GradleBuild.load(repoDir);
         GradleScript rootScript = GradleScript.read(build.rootProject().buildFile());
         VersionCatalog catalog = VersionCatalog.read(repoDir);
         ConventionPlugins conventions = ConventionPlugins.load(repoDir);
+        String externalModuleVersion = externalVersion.isExternal(repoDir) ? externalVersion.snapshotVersion() : null;
 
         // Configuration the root script applies to other projects.
         List<int[]> subBlocks = rootScript != null ? rootScript.blocks("subprojects") : List.of();
@@ -107,8 +118,9 @@ public class GradleParser implements ProjectParser {
             Map<String, String> props = GradlePropertyResolver.projectProperties(build, project);
             String group = firstNonNull(script != null ? GradleDeclarations.group(script, own) : null,
                     sharedGroup, props.get("group"));
-            String version = firstNonNull(script != null ? GradleDeclarations.version(script, own) : null,
-                    sharedVersion, props.get("version"));
+            String version = externalModuleVersion != null ? externalModuleVersion
+                    : firstNonNull(script != null ? GradleDeclarations.version(script, own) : null,
+                            sharedVersion, props.get("version"));
             String artifactId = script != null ? GradleDeclarations.artifactId(script) : null;
             if (artifactId == null) artifactId = project.name();
             if (group == null) {

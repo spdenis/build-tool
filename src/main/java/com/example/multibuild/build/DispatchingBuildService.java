@@ -29,9 +29,15 @@ public class DispatchingBuildService implements BuildService {
 
     private static final Logger log = LoggerFactory.getLogger(DispatchingBuildService.class);
 
-    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos)
-    @Value("${build.service.force:${build.service:LOCAL}}")
+    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos);
+    // blank values fall through, so `build.service.force=` keeps build.service and `build.service=` means local
     private BuildServiceType defaultBuildService;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setDefaultBuildService(@Value("${build.service.force:}") String force,
+                               @Value("${build.service:}") String service) {
+        this.defaultBuildService = BuildServiceType.defaultOf(force, service);
+    }
 
     private final BuildService localService;
     private final BuildService teamCityService;

@@ -7,9 +7,11 @@ import com.example.multibuild.git.GitService;
 import com.example.multibuild.buildsystem.BuildSystem;
 import com.example.multibuild.buildsystem.DependencyUpdater;
 import com.example.multibuild.buildsystem.VersionUpdater;
+import com.example.multibuild.gradle.ExternalVersion;
 import com.example.multibuild.model.Artifact;
 import com.example.multibuild.model.BuildServiceType;
 import com.example.multibuild.model.Module;
+import com.example.multibuild.model.ReleaseBump;
 import com.example.multibuild.model.RepoConfig;
 import com.example.multibuild.model.ResumeState;
 import org.slf4j.Logger;
@@ -30,9 +32,34 @@ public class ReleaseService {
     @Value("${dry.mode:false}")
     private boolean dryMode;
 
-    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos)
-    @Value("${build.service.force:${build.service:LOCAL}}")
+    // build.service.force, when set, overrides build.service (and every per-repo buildService, see Main.loadRepos);
+    // blank values fall through, so `build.service.force=` keeps build.service and `build.service=` means local
     private BuildServiceType defaultBuildService;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setDefaultBuildService(@Value("${build.service.force:}") String force,
+                               @Value("${build.service:}") String service) {
+        this.defaultBuildService = BuildServiceType.defaultOf(force, service);
+    }
+
+    // Release of an externally versioned Gradle repo (see ExternalVersion): the next version after the latest one
+    // in the Maven release repository (see ReleaseVersions), raising release.bump — "minor" (default) or "major",
+    // overridable per repo with "releaseBump" in repos.json; release.version.initial when nothing is released yet.
+    @Value("${release.bump:minor}")
+    private String releaseBump = "minor";
+
+    @Value("${release.version.suffix-pattern:" + ReleaseVersions.DEFAULT_SUFFIX_PATTERN + "}")
+    private String releaseSuffixPattern = ReleaseVersions.DEFAULT_SUFFIX_PATTERN;
+
+    @Value("${release.version.initial:1.0.0}")
+    private String initialReleaseVersion = "1.0.0";
+
+    private ExternalVersion externalVersion = ExternalVersion.DISABLED;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setExternalVersion(ExternalVersion externalVersion) {
+        this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
+    }
 
     private final VersionUpdater pomVersionUpdater;
     private final DependencyUpdater dependencyVersionUpdater;
@@ -66,6 +93,18 @@ public class ReleaseService {
         Map<Path, String> releaseVersionByRepo = new LinkedHashMap<>();
 
         for (Path repoRoot : repoRoots) {
+            if (isExternal(repoRoot, repoConfigs)) {
+                // planned by an interrupted run: the Maven repository may already hold it, don't compute past it
+                String release = resumeState.getPlannedReleaseVersion(repoRoot);
+                if (release == null) {
+                    if (resumeState.isReleasePhase1Complete()) continue;   // resolved below from the resume state
+                    release = nextExternalRelease(repoRoot, repoConfigs.get(repoRoot));
+                    resumeState.setPlannedReleaseVersion(repoRoot, release);
+                }
+                releaseVersionByRepo.put(repoRoot, release);
+                log.info("  [{}] version set by -P{} → {}", repoRoot.getFileName(), externalVersion.property(), release);
+                continue;
+            }
             String current = pomVersionUpdater.getRootVersion(repoRoot);
             if (current == null) {
                 RepoConfig config = repoConfigs.get(repoRoot);
@@ -80,6 +119,11 @@ public class ReleaseService {
                 continue;
             }
             String release = baseVersion(current);
+            if (release.isEmpty() || !Character.isDigit(release.charAt(0))) {
+                // e.g. a branch-only version (integration-SNAPSHOT, snapshot.version.branch-only=true)
+                throw new RuntimeException("Cannot release " + repoRoot.getFileName() + ": version '" + current
+                        + "' has no numeric part — set a numeric version (or a version override) first");
+            }
             releaseVersionByRepo.put(repoRoot, release);
             log.info("  [{}] {} → {}", repoRoot.getFileName(), current, release);
         }
@@ -89,7 +133,7 @@ public class ReleaseService {
             if (rv != null) releaseVersionByKey.put(entry.getKey().key(), rv);
         }
 
-        Map<Path, String> outOfScopeVersions = resolveOutOfScopeReleases(outOfScopeDeps, resumeState);
+        Map<Path, String> outOfScopeVersions = resolveOutOfScopeReleases(outOfScopeDeps, resumeState, repoConfigs);
         for (Map.Entry<Artifact, Module> entry : moduleMap.entrySet()) {
             String rv = outOfScopeVersions.get(entry.getValue().getRepoRoot());
             if (rv != null) releaseVersionByKey.putIfAbsent(entry.getKey().key(), rv);
@@ -103,7 +147,7 @@ public class ReleaseService {
             log.info("  Setting release versions in build files...");
             for (Path repoRoot : repoRoots) {
                 String release = releaseVersionByRepo.get(repoRoot);
-                if (release == null) continue;
+                if (release == null || isExternal(repoRoot, repoConfigs)) continue;   // external: no version in files
                 pomVersionUpdater.setVersions(repoRoot, release);
             }
 
@@ -150,6 +194,16 @@ public class ReleaseService {
                 if (stateVersion != null) {
                     releaseVersionByRepo.put(repoRoot, stateVersion);
                     log.info("  [{}] Resumed — using built version {}", repoRoot.getFileName(), stateVersion);
+                    continue;
+                }
+                if (isExternal(repoRoot, repoConfigs)) {
+                    String planned = resumeState.getPlannedReleaseVersion(repoRoot);
+                    if (planned == null) {
+                        throw new RuntimeException("Cannot resume the release of " + repoRoot.getFileName()
+                                + ": its release version is not in the resume state (plannedReleaseVersions)");
+                    }
+                    releaseVersionByRepo.put(repoRoot, planned);
+                    log.info("  [{}] Resumed at planned version {}", repoRoot.getFileName(), planned);
                     continue;
                 }
                 String v = pomVersionUpdater.getRootVersion(repoRoot);
@@ -270,6 +324,12 @@ public class ReleaseService {
             for (Path repoRoot : newlyBuilt) {
                 String release = releaseVersionByRepo.get(repoRoot);
                 if (release == null) continue;
+                if (isExternal(repoRoot, repoConfigs)) {
+                    log.info("  [{}] Released {} — version set by -P{}, no next development version to commit",
+                            repoRoot.getFileName(), release, externalVersion.property());
+                    resumeState.markCompleted(repoRoot, release);
+                    continue;
+                }
                 if (!BuildSystem.hasBuildFile(repoRoot)) {
                     log.info("  [{}] No build file — skipping version bump", repoRoot.getFileName());
                     resumeState.markCompleted(repoRoot, release);
@@ -299,7 +359,8 @@ public class ReleaseService {
     // on them, and a release must not depend on a snapshot. Each one is pinned to the version
     // recorded in the resume state (released earlier in this flow), otherwise to the latest
     // release in the Maven repository that is not newer than the repo's current version.
-    private Map<Path, String> resolveOutOfScopeReleases(Collection<Path> repos, ResumeState resumeState) {
+    private Map<Path, String> resolveOutOfScopeReleases(Collection<Path> repos, ResumeState resumeState,
+                                                        Map<Path, RepoConfig> repoConfigs) {
         Map<Path, String> result = new LinkedHashMap<>();
         if (repos.isEmpty()) return result;
         log.info("  Resolving released versions of {} dependency repo(s) outside the build target...", repos.size());
@@ -310,7 +371,11 @@ public class ReleaseService {
             String source = "resume state";
             if (version == null || version.endsWith("-SNAPSHOT")) {
                 Artifact root = pomVersionUpdater.getRootArtifact(repo);
-                version = root != null && mavenClient.isReleasesConfigured() ? latestReleaseUpTo(root) : null;
+                boolean found = root != null && mavenClient.isReleasesConfigured();
+                // an externally versioned repo carries no version to bound the search: its latest release
+                version = !found ? null
+                        : isExternal(repo, repoConfigs) ? latestExternalRelease(root).orElse(null)
+                        : latestReleaseUpTo(root);
                 source = "Maven repository";
             }
             if (version == null) {
@@ -327,6 +392,39 @@ public class ReleaseService {
                     + ". Release them first, include them in the build, or set build.target.update-deps=false.");
         }
         return result;
+    }
+
+    private boolean isExternal(Path repoRoot, Map<Path, RepoConfig> repoConfigs) {
+        return externalVersion.isExternal(repoRoot, repoConfigs.get(repoRoot));
+    }
+
+    // The release version of an externally versioned Gradle repo: the next one after its latest release.
+    String nextExternalRelease(Path repoRoot, RepoConfig config) {
+        Artifact root = pomVersionUpdater.getRootArtifact(repoRoot);
+        if (root == null) {
+            throw new RuntimeException("Cannot compute the release version of " + repoRoot.getFileName()
+                    + ": no published module found in its Gradle build");
+        }
+        if (!mavenClient.isReleasesConfigured()) {
+            throw new RuntimeException("Releasing " + repoRoot.getFileName() + " (version set by -P"
+                    + externalVersion.property() + ") requires lightspeed.maven-repo.releases-url"
+                    + " to find its latest release");
+        }
+        ReleaseBump bump = config != null && config.getReleaseBump() != null
+                ? config.getReleaseBump() : ReleaseBump.fromValue(releaseBump);
+        if (bump == null) bump = ReleaseBump.MINOR;
+        Optional<String> latest = latestExternalRelease(root);
+        ReleaseVersions versions = new ReleaseVersions(releaseSuffixPattern);
+        final ReleaseBump b = bump;
+        String next = latest.map(l -> versions.next(l, b)).orElse(initialReleaseVersion);
+        log.info("  [{}] latest release of {}: {} → {} release {}", repoRoot.getFileName(), root.key(),
+                latest.orElse("none"), bump.name().toLowerCase(), next);
+        return next;
+    }
+
+    private Optional<String> latestExternalRelease(Artifact root) {
+        return new ReleaseVersions(releaseSuffixPattern)
+                .latest(mavenClient.releasedVersionsStrict(root.getGroupId(), root.getArtifactId()));
     }
 
     private String latestReleaseUpTo(Artifact root) {

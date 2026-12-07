@@ -135,6 +135,10 @@ public class Main implements CommandLineRunner {
     private final BuildService buildService;
     private final ReleaseService releaseService;
     private final ObjectMapper objectMapper;
+
+    // versionSource of repos.json for the parser of externally versioned Gradle repos
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.multibuild.gradle.ExternalVersion externalVersion;
     private final CommitMessageFormatter commitFormatter;
     private final GitHubService gitHubService;
     private final UDeployService uDeployService;
@@ -233,6 +237,7 @@ public class Main implements CommandLineRunner {
         CloneResult cloned = skipGit ? useLocalRepos(repoEntries, workDir) : cloneAndBranch(repoEntries, workDir);
         List<Path> clonedPaths = cloned.paths();
         Map<Path, RepoConfig> repoConfigByPath = cloned.configByPath();
+        if (externalVersion != null) externalVersion.register(repoConfigByPath);
 
         // Push any commits left unpushed by a prior dry-mode run before starting the build.
         // This is a no-op when local is already in sync with remote.
@@ -535,6 +540,7 @@ public class Main implements CommandLineRunner {
                     gitService.pull(repoDir);
                 });
 
+        if (externalVersion != null) externalVersion.register(cloned.configByPath());
         List<RepositoryProject> projects = aggregator.aggregate(cloned.paths());
         DependencyGraph<String> graph = aggregator.buildGraph(projects).map(p -> p.getFileName().toString());
 
