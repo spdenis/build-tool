@@ -583,6 +583,15 @@ class MultiBuildFunctionalTest {
     }
 
     @Test
+    void ignoreFailures_isRefusedForARelease() {
+        assertThat(com.example.multibuild.app.Main.ignoreFailuresConflict(BuildMode.RELEASE, true))
+                .contains("build.ignore-failures").contains("build.mode=release");
+        assertThat(com.example.multibuild.app.Main.ignoreFailuresConflict(BuildMode.RELEASE, false)).isNull();
+        assertThat(com.example.multibuild.app.Main.ignoreFailuresConflict(BuildMode.SNAPSHOT, true)).isNull();
+        assertThat(com.example.multibuild.app.Main.ignoreFailuresConflict(BuildMode.PATCH, true)).isNull();
+    }
+
+    @Test
     void release_buildTarget_pinsDependencyOnOutOfScopeRepoToReleasedVersion() throws Exception {
         // Only service-b is released; lib-a is outside the build target but was released
         // earlier in this flow as 0.9.0 (recorded in the resume state).

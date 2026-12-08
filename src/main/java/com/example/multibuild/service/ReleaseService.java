@@ -53,7 +53,6 @@ public class ReleaseService {
 
     @Value("${release.version.initial:1.0.0}")
     private String initialReleaseVersion = "1.0.0";
-
     private ExternalVersion externalVersion = ExternalVersion.DISABLED;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)

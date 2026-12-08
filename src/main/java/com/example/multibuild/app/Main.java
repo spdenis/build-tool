@@ -71,6 +71,15 @@ public class Main implements CommandLineRunner {
     @Value("${skip.git:false}")
     private boolean skipGit;
 
+    // A failed build does not stop the run: the next layers are built anyway, failures are reported at the end.
+    // Snapshot / patch builds only: a release must not go on when a repo it depends on was not released.
+    @Value("${build.ignore-failures:false}")
+    private boolean ignoreBuildFailures = false;
+
+    // Most repos cloned (and branched) at the same time; the rest wait for a free thread.
+    @Value("${git.threads:10}")
+    private int gitThreads = 10;
+
     @Value("${build.target:}")
     private String buildTarget;
 
@@ -198,6 +207,11 @@ public class Main implements CommandLineRunner {
     private void runBuild(String reposFile) throws Exception {
         if (branchService.getIntegrationBranch().isBlank()) {
             System.err.println("[ERROR] integration.branch is required but not set.");
+            System.exit(1);
+        }
+        String incompatible = ignoreFailuresConflict(buildMode, ignoreBuildFailures);
+        if (incompatible != null) {
+            System.err.println("[ERROR] " + incompatible);
             System.exit(1);
         }
 
@@ -365,6 +379,7 @@ public class Main implements CommandLineRunner {
                         if (error == null) resumeState.markCompleted(repoRoot, versionByRepo.get(repoRoot));
                         else resumeState.markFailed(repoRoot, error);
                     };
+                    List<String> ignoredFailures = new ArrayList<>();
                     for (List<Path> layer : buildLayers) {
                         List<Path> layerToBuild = layer.stream()
                                 .filter(r -> !resumeState.isCompleted(r))
@@ -383,10 +398,23 @@ public class Main implements CommandLineRunner {
                             }
                             dependencyVersionService.apply(depVersionModules, layerToBuild, repoConfigByPath,
                                     builtVersionsByRepo);
-                            buildService.buildAll(List.of(layerToBuild), moduleMap, repoConfigByPath,
-                                    resumeState.getCompletedRepoNames(), Collections.emptyMap(),
-                                    onRepoComplete);
+                            try {
+                                buildService.buildAll(List.of(layerToBuild), moduleMap, repoConfigByPath,
+                                        resumeState.getCompletedRepoNames(), Collections.emptyMap(),
+                                        onRepoComplete);
+                            } catch (com.example.multibuild.build.BuildFailedException e) {
+                                if (!ignoreBuildFailures) throw e;
+                                log.warn("  Build failure(s) ignored (build.ignore-failures) — continuing with the next layer:\n{}",
+                                        e.getMessage());
+                                ignoredFailures.add(e.getMessage());
+                            }
                         }
+                    }
+                    if (!ignoredFailures.isEmpty()) {
+                        // every layer was built; fail now so the state file is kept and the failed repos can be resumed
+                        throw new com.example.multibuild.build.BuildFailedException(
+                                "Build finished with " + ignoredFailures.size() + " failed layer(s):\n"
+                                        + String.join("\n---\n", ignoredFailures), Set.of());
                     }
                     if (willPause) {
                         long total = allLayers.stream().flatMap(List::stream).count();
@@ -732,6 +760,16 @@ public class Main implements CommandLineRunner {
         return repos;
     }
 
+    // null when the combination is allowed, otherwise the error to report
+    public static String ignoreFailuresConflict(BuildMode mode, boolean ignoreFailures) {
+        if (ignoreFailures && mode == BuildMode.RELEASE) {
+            return "build.ignore-failures=true cannot be used with build.mode=release: a release stops at the first"
+                    + " failed layer (repos depending on a failed one would be released against a version that was"
+                    + " never published).";
+        }
+        return null;
+    }
+
     static void forceBuildService(List<RepoConfig> repos, String force) {
         if (force == null || force.isBlank()) return;
         BuildServiceType forced = BuildServiceType.fromValue(force.trim());
@@ -747,13 +785,15 @@ public class Main implements CommandLineRunner {
         });
     }
 
-    // Clones all repos in parallel and runs afterClone on each one.
+    // Clones all repos in parallel, at most git.threads at a time, and runs afterClone on each one.
     private CloneResult cloneRepos(List<RepoConfig> repoEntries, Path workDir,
                                    BiConsumer<Path, RepoConfig> afterClone) {
         int total = repoEntries.size();
         // Pre-sized array keeps insertion order without synchronization (each index written by one thread)
         Path[] clonedArray = new Path[total];
-        var executor = Executors.newCachedThreadPool();
+        int threads = Math.max(1, Math.min(gitThreads, Math.max(total, 1)));
+        if (total > threads) log.info("Cloning {} repos with {} threads (git.threads)", total, threads);
+        var executor = Executors.newFixedThreadPool(threads);
         try {
             List<CompletableFuture<Void>> futures = new ArrayList<>(total);
             for (int i = 0; i < total; i++) {
