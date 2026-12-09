@@ -138,11 +138,11 @@ final class GradleDeclarations {
     }
 
     static String group(GradleScript script, List<int[]> include) {
-        return firstValue(script, GROUP_DECL, 2, include, nonProjectBlocks(script));
+        return firstValue(script, GROUP_DECL, 2, include, nonProjectBlocks(script), true);
     }
 
     static String version(GradleScript script, List<int[]> include) {
-        return firstValue(script, VERSION_DECL, 2, include, nonProjectBlocks(script));
+        return firstValue(script, VERSION_DECL, 2, include, nonProjectBlocks(script), true);
     }
 
     // Blocks whose `group = ...` / `version = ...` lines do not describe the project itself.
@@ -167,21 +167,40 @@ final class GradleDeclarations {
     }
 
     static String artifactId(GradleScript script) {
-        String id = firstValue(script, ARTIFACT_ID_DECL, 1, null, List.of());
-        return id != null ? id : firstValue(script, ARCHIVES_NAME_DECL, 1, null, List.of());
+        String id = firstValue(script, ARTIFACT_ID_DECL, 1, null, List.of(), false);
+        return id != null ? id : firstValue(script, ARCHIVES_NAME_DECL, 1, null, List.of(), false);
     }
 
     private static String firstValue(GradleScript script, Pattern p, int group,
-                                     List<int[]> include, List<int[]> excluded) {
+                                     List<int[]> include, List<int[]> excluded, boolean projectLevelOnly) {
         Matcher m = p.matcher(script.text);
         while (m.find()) {
             int valuePos = m.start(group);
             if (!script.isStringStart(valuePos - 1)) continue;
             if (include != null && !GradleScript.within(include, valuePos)) continue;
             if (GradleScript.within(excluded, valuePos)) continue;
+            // only the project's own property: at the top level of the script, or directly in the body of an
+            // allprojects / subprojects / project(...) block — not e.g. a task's `group = "generation"`
+            if (!projectLevelOnly) return m.group(group);
+            int base = 0;
+            if (include != null) {
+                for (int[] r : include) if (valuePos >= r[0] && valuePos < r[1]) { base = depth(script, r[0]); break; }
+            }
+            if (depth(script, valuePos) != base) continue;
             return m.group(group);
         }
         return null;
+    }
+
+    // Number of braces of code still open at pos (braces in strings and comments are masked).
+    private static int depth(GradleScript script, int pos) {
+        int depth = 0;
+        for (int i = 0; i < pos && i < script.code.length(); i++) {
+            char c = script.code.charAt(i);
+            if (c == '{') depth++;
+            else if (c == '}') depth--;
+        }
+        return depth;
     }
 
     // Name of the property a version reference points to: "$x", "${x}", "${project.x}",

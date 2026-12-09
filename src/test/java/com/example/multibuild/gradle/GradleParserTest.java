@@ -249,4 +249,62 @@ class GradleParserTest {
 
         assertThat(projectPaths()).containsExactly(":", ":core");
     }
+
+    @Test
+    void taskGroup_isNotTheProjectGroup() {
+        write(repo.resolve("settings.gradle.kts"), "rootProject.name = \"svc\"\ninclude(\":api\")\n");
+        write(repo.resolve("gradle.properties"), "group=com.acme\nversion=1.0.0\n");
+        write(repo.resolve("build.gradle.kts"), """
+                tasks.register("generateAll") {
+                    group = "generation"
+                }
+                """);
+        write(repo.resolve("api/build.gradle.kts"), """
+                plugins { `java-library` }
+                tasks.named("openApiGenerate") {
+                    group = "generation"
+                    version = "9.9.9"
+                }
+                openApiGenerate {
+                    group = "generation"
+                }
+                """);
+
+        Module m = parser.parse(repo).getModules().get(0);
+
+        assertThat(m.getArtifact().toString()).isEqualTo("com.acme:api:1.0.0");
+    }
+
+    @Test
+    void projectGroup_topLevelAndInSubprojectsStillRead() {
+        write(repo.resolve("settings.gradle.kts"), "rootProject.name = \"svc\"\ninclude(\":a\", \":b\")\n");
+        write(repo.resolve("build.gradle.kts"), """
+                subprojects {
+                    group = "com.shared"
+                    version = "2.0.0"
+                    tasks.register("x") { group = "generation" }
+                }
+                """);
+        write(repo.resolve("a/build.gradle.kts"), "plugins { `java-library` }\n");
+        write(repo.resolve("b/build.gradle.kts"), "plugins { `java-library` }\ngroup = \"com.own\"\n");
+
+        assertThat(parser.parse(repo).getModules()).extracting(mod -> mod.getArtifact().toString())
+                .containsExactly("com.shared:a:2.0.0", "com.own:b:2.0.0");
+    }
+
+    @Test
+    void jaxbTaskGroup_withASpace_isNotTheProjectGroup() {
+        write(repo.resolve("settings.gradle.kts"), "rootProject.name = \"svc\"\n");
+        write(repo.resolve("gradle.properties"), "group=com.acme\nversion=1.0.0\n");
+        write(repo.resolve("build.gradle.kts"), """
+                plugins { `java-library` }
+                val xjc by tasks.registering(JavaExec::class) {
+                    group = "code generation"
+                    description = "Generates JAXB classes"
+                }
+                tasks.withType<JavaCompile>().configureEach { dependsOn(xjc) }
+                """);
+
+        assertThat(parser.parse(repo).getModules().get(0).getArtifact().toString()).isEqualTo("com.acme:svc:1.0.0");
+    }
 }
