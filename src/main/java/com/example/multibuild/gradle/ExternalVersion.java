@@ -98,14 +98,23 @@ public class ExternalVersion {
     // gradle.group.pattern; null when neither is set or a property of the pattern is missing.
     public String derivedGroup(Path repoDir, String rootProjectName, String projectName, Map<String, String> properties) {
         String override = groupOverrides.get(key(repoDir));
-        if (override != null) return override;
+        if (override != null) {
+            log.debug("Group of {} in {}: {} (repos.json \"group\")", projectName, repoDir.getFileName(), override);
+            return override;
+        }
         if (groupPattern == null || groupPattern.isBlank()) return null;
         java.util.regex.Matcher m = PLACEHOLDER.matcher(groupPattern.trim());
         StringBuilder sb = new StringBuilder();
+        List<String> sources = new ArrayList<>();
         while (m.find()) {
             String name = m.group(1);
             String value = properties != null ? properties.get(name) : null;
-            if (value == null || value.isBlank()) value = settingsValue(repoDir, name);
+            String source = "gradle.properties";
+            if (value == null || value.isBlank()) {
+                SettingsValue fromSettings = settingsAssignment(repoDir, name);
+                value = fromSettings != null ? fromSettings.value() : null;
+                source = fromSettings != null ? fromSettings.where() : null;
+            }
             if (value == null || value.isBlank()) {
                 value = switch (name) {
                     case "rootProject", "rootProject.name" -> rootProjectName;
@@ -113,38 +122,70 @@ public class ExternalVersion {
                     case "project" -> projectName;
                     default -> null;
                 };
+                source = switch (name) {
+                    case "rootProject", "rootProject.name" ->
+                            "root project name as parsed (the repo directory name when settings sets none)";
+                    case "repo" -> "repo directory name";
+                    case "project" -> "Gradle project name";
+                    default -> null;
+                };
             }
             if (value == null || value.isBlank()) {
-                org.slf4j.LoggerFactory.getLogger(ExternalVersion.class).warn(
-                        "No group for {} in {}: '{}' of gradle.group.pattern is set neither in gradle.properties nor"
-                                + " in settings.gradle(.kts)", projectName, repoDir.getFileName(), name);
+                log.warn("No group for {} in {}: '{}' of gradle.group.pattern is set neither in gradle.properties nor"
+                        + " in settings.gradle(.kts)", projectName, repoDir.getFileName(), name);
                 return null;
             }
+            if (value.contains("$") && warnedInterpolation.add(repoDir.getFileName() + ":" + name)) {
+                log.warn("'{}' of gradle.group.pattern in {} is '{}' ({}): a computed value, used as is",
+                        name, repoDir.getFileName(), value, source);
+            }
+            sources.add("{" + name + "}=" + value.trim() + " (" + source + ")");
             m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(value.trim()));
         }
         m.appendTail(sb);
+        log.debug("Group of {} in {}: {} from {} — {}", projectName, repoDir.getFileName(), sb, groupPattern.trim(),
+                String.join(", ", sources));
         return sb.toString();
     }
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ExternalVersion.class);
+
+    private final Set<String> warnedInterpolation = ConcurrentHashMap.newKeySet();
+
     private static final java.util.regex.Pattern PLACEHOLDER = java.util.regex.Pattern.compile("\\{([^{}]+)}");
+
+    record SettingsValue(String value, String where) {}
 
     // A literal assignment of key in the repo's settings script: `key = "value"` (also `val key = ...`) or
     // `extra["key"] = "value"`; null when absent or not a literal.
     static String settingsValue(Path repoDir, String key) {
-        for (String name : List.of("settings.gradle.kts", "settings.gradle")) {
+        SettingsValue v = settingsAssignment(repoDir, key);
+        return v != null ? v.value() : null;
+    }
+
+    // Same, with the file and line it was read from. Assignments in comments are ignored; the settings file is
+    // the one the parser reads (settings.gradle, else settings.gradle.kts).
+    static SettingsValue settingsAssignment(Path repoDir, String key) {
+        for (String name : List.of("settings.gradle", "settings.gradle.kts")) {
             Path file = repoDir.resolve(name);
             if (!java.nio.file.Files.isRegularFile(file)) continue;
-            String text;
+            GradleScript script;
             try {
-                text = java.nio.file.Files.readString(file);
-            } catch (java.io.IOException e) {
+                script = GradleScript.read(file);
+            } catch (RuntimeException e) {
                 return null;
             }
+            String text = script.text;
             String k = java.util.regex.Pattern.quote(key);
             java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                    "(?m)^[ \\t]*(?:(?:val|var|def)\\s+)?(?:" + k + "|(?:settings\\.)?extra\\[\\s*[\"']" + k
-                            + "[\"']\\s*])\\s*(?::\\s*String\\s*)?=\\s*[\"']([^\"'$\\n]*)[\"']").matcher(text);
-            if (m.find()) return m.group(1);
+                    "(?m)^[ \\t]*(?<lhs>(?:(?:val|var|def)\\s+)?(?:" + k + "|(?:settings\\.)?extra\\[\\s*[\"']" + k
+                            + "[\"']\\s*]))\\s*(?::\\s*String\\s*)?=\\s*[\"']([^\"'$\\n]*)[\"']").matcher(text);
+            while (m.find()) {
+                if (!script.isCode(m.start("lhs"))) continue;
+                int line = 1 + (int) text.substring(0, m.start()).chars().filter(c -> c == '\n').count();
+                return new SettingsValue(m.group(2), name + ":" + line);
+            }
+            return null;
         }
         return null;
     }

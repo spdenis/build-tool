@@ -248,4 +248,16 @@ class ExternalVersionTest {
         assertThat(versions.getRootVersion(parent)).isNull();
         assertThat(versions.getRootArtifact(parent).key()).isEqualTo("com.dummy.parent:bom");
     }
+
+    @Test
+    void settingsAssignment_ignoresCommentsAndTellsWhereTheValueComesFrom(@org.junit.jupiter.api.io.TempDir Path dir)
+            throws Exception {
+        java.nio.file.Files.writeString(dir.resolve("settings.gradle.kts"),
+                "/*\nrootProject.name = \"old\"\n*/\n// rootProject.name = \"older\"\nrootProject.name = \"real\"\n");
+
+        ExternalVersion.SettingsValue v = ExternalVersion.settingsAssignment(dir, "rootProject.name");
+
+        org.assertj.core.api.Assertions.assertThat(v.value()).isEqualTo("real");
+        org.assertj.core.api.Assertions.assertThat(v.where()).isEqualTo("settings.gradle.kts:5");
+    }
 }
