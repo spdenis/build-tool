@@ -87,6 +87,13 @@ public class GradleParser implements ProjectParser {
             sharedVersion = GradleDeclarations.version(rootScript, sharedBlocks.isEmpty() ? List.of() : sharedBlocks);
         }
 
+        if (log.isDebugEnabled()) {
+            log.debug("[{}] Gradle build: root project '{}', {} project(s) from settings: {}{}", repoDir.getFileName(),
+                    build.rootName, build.projects.size(),
+                    build.projects.stream().map(GradleBuild.Project::path).toList(),
+                    build.isMultiProject() ? "" : " — single-project build: the root project is the only module");
+        }
+
         List<Module> modules = new ArrayList<>();
         for (GradleBuild.Project project : build.projects) {
             boolean root = project.isRoot();
@@ -113,11 +120,20 @@ public class GradleParser implements ProjectParser {
             }
             plugins = conventions.pluginsOf(plugins);
 
-            if (!isModule(build, project, plugins, deps)) continue;
+            if (!isModule(build, project, plugins, deps)) {
+                log.debug("[{}] {}: not a module (no java/library/publish-like plugin{}) — plugins {}",
+                        repoDir.getFileName(), project.path(), project.isRoot() ? "" : ", no dependency, no src/main",
+                        plugins);
+                continue;
+            }
 
             Map<String, String> props = GradlePropertyResolver.projectProperties(build, project);
-            String group = firstNonNull(script != null ? GradleDeclarations.group(script, own) : null,
-                    sharedGroup, props.get("group"));
+            String scriptGroup = script != null ? GradleDeclarations.group(script, own) : null;
+            String group = firstNonNull(scriptGroup, sharedGroup, props.get("group"));
+            String groupSource = scriptGroup != null ? "group = in " + script.file.getFileName()
+                    : sharedGroup != null ? "group = in allprojects/subprojects of the root build script"
+                    : props.get("group") != null ? "group in gradle.properties"
+                    : "derived (gradle.group.pattern / repos.json \"group\")";
             // set by a convention plugin: derived (gradle.group.pattern / repos.json "group")
             if (group == null) group = externalVersion.derivedGroup(repoDir, build.rootName, project.name(), props);
             String version = externalModuleVersion != null ? externalModuleVersion
@@ -141,6 +157,12 @@ public class GradleParser implements ProjectParser {
             }
             modules.add(new Module(new Artifact(group, artifactId, version != null ? version : "unknown"),
                     dependencies, project.dir(), repoDir));
+            if (log.isDebugEnabled()) {
+                log.debug("[{}] {}: module {}:{}:{} — group from {}; {} dependency(ies){}", repoDir.getFileName(),
+                        project.path(), group, artifactId, version, groupSource, dependencies.size(),
+                        dependencies.isEmpty() ? "" : ": " + dependencies.stream()
+                                .map(d -> d.getArtifact().key() + ":" + d.getArtifact().getVersion()).toList());
+            }
         }
         return new RepositoryProject(repoDir.getFileName().toString(), repoDir, modules, List.of());
     }
