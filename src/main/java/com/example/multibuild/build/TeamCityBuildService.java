@@ -35,6 +35,10 @@ public class TeamCityBuildService implements BuildService {
     @Value("${integration.branch:}")
     private String integrationBranch;
 
+    // as for local builds: Gradle repos get teamcity.gradle-skip-tests-args in the Gradle command parameters
+    @Value("${build.skip.tests:false}")
+    private boolean skipTests;
+
     private ExternalVersion externalVersion = ExternalVersion.DISABLED;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -79,9 +83,7 @@ public class TeamCityBuildService implements BuildService {
                 String configId = resolveConfigId(representative, repoConfigs.get(repoRoot));
                 String branch = buildBranchByRepo.getOrDefault(repoRoot, integrationBranch);
                 // an externally versioned Gradle repo gets its version as a build parameter (→ -P<property>)
-                Map<String, String> params = externalVersion.isExternal(repoRoot, repoConfigs.get(repoRoot))
-                        ? Map.of(externalVersion.teamCityParameter(), externalVersion.buildVersion(repoRoot, buildBranchByRepo))
-                        : Map.of();
+                Map<String, String> params = buildParameters(repoRoot, repoConfigs.get(repoRoot), buildBranchByRepo);
                 log.info("Triggering TeamCity build config {} for {} on branch/tag {}{}",
                         configId, repoRoot.getFileName(), branch, params.isEmpty() ? "" : " with " + params);
                 String buildId = triggerBuild(configId, branch, null, params);
@@ -212,6 +214,35 @@ public class TeamCityBuildService implements BuildService {
         throw new RuntimeException("Cannot resolve TeamCity config ID: no RepoConfig and no artifacts found for repo");
     }
 
+    // Per-repo build parameters. An externally versioned Gradle repo gets its version as
+    // teamcity.gradle.version-param; every Gradle repo gets, in the template's Gradle command parameters, the
+    // arguments a local build would add: -P<property>=<version> and, with build.skip.tests, the skip-tests args.
+    // A value configured for that parameter in teamcity.build-parameters comes first.
+    Map<String, String> buildParameters(Path repoRoot, RepoConfig config, Map<Path, String> buildBranchByRepo) {
+        Map<String, String> params = new LinkedHashMap<>();
+        if (com.example.multibuild.buildsystem.BuildSystem.detect(repoRoot)
+                != com.example.multibuild.buildsystem.BuildSystem.GRADLE) {
+            return params;
+        }
+        List<String> gradleArgs = new ArrayList<>();
+        if (externalVersion.isExternal(repoRoot, config)) {
+            String version = externalVersion.buildVersion(repoRoot, buildBranchByRepo);
+            params.put(externalVersion.teamCityParameter(), version);
+            gradleArgs.addAll(externalVersion.gradleArgs(version));
+        }
+        // per repo (repos.json "gradleSkipTestsArgs") first: "" for a repo without tests
+        String skipArgs = config != null && config.getGradleSkipTestsArgs() != null
+                ? config.getGradleSkipTestsArgs() : props.getGradleSkipTestsArgs();
+        if (skipTests && skipArgs != null && !skipArgs.isBlank()) gradleArgs.add(skipArgs.trim());
+        String name = props.getGradleCommandParametersParam();
+        if (name != null && !name.isBlank() && !gradleArgs.isEmpty()) {
+            String configured = props.getBuildParameters().get(name.trim());
+            if (configured != null && !configured.isBlank()) gradleArgs.add(0, configured.trim());
+            params.put(name.trim(), String.join(" ", gradleArgs));
+        }
+        return params;
+    }
+
     private String triggerBuild(String configId, String branchName, Integer pinnedAgentId,
                                 Map<String, String> extraParams) {
         if (props.getUrl().isBlank()) {
@@ -228,8 +259,10 @@ public class TeamCityBuildService implements BuildService {
             }
             List<Map<String, String>> buildProps = new ArrayList<>();
             buildProps.add(Map.of("name", "system.skipTests", "value", "true"));
-            props.getBuildParameters().forEach((k, v) -> buildProps.add(Map.of("name", k, "value", v)));
-            extraParams.forEach((k, v) -> buildProps.add(Map.of("name", k, "value", v)));
+            // a per-repo parameter replaces the global one of the same name (never sent twice)
+            Map<String, String> parameters = new LinkedHashMap<>(props.getBuildParameters());
+            parameters.putAll(extraParams);
+            parameters.forEach((k, v) -> buildProps.add(Map.of("name", k, "value", v)));
             payload.put("properties", Map.of("property", buildProps));
             String body = objectMapper.writeValueAsString(payload);
 

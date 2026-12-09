@@ -19,6 +19,9 @@ public class RepoConfig {
     private VersionSource versionSource;
     // Release of an externally versioned Gradle repo: "minor" or "major", overriding release.bump.
     private ReleaseBump releaseBump;
+    // Gradle + TeamCity only: the arguments skipping tests when build.skip.tests=true, overriding
+    // teamcity.gradle-skip-tests-args; "" passes none (a repo with no test task, where `-x test` would fail).
+    private String gradleSkipTestsArgs;
     // Gradle only: the group of a build declaring none (set by a convention plugin), overriding gradle.group.pattern.
     private String group;
     // Artifact coordinates (groupId:artifactId) to poll in the Maven release repo after a release build.
@@ -77,6 +80,9 @@ public class RepoConfig {
 
     public ReleaseBump getReleaseBump() { return releaseBump; }
     public void setReleaseBump(ReleaseBump releaseBump) { this.releaseBump = releaseBump; }
+
+    public String getGradleSkipTestsArgs() { return gradleSkipTestsArgs; }
+    public void setGradleSkipTestsArgs(String gradleSkipTestsArgs) { this.gradleSkipTestsArgs = gradleSkipTestsArgs; }
 
     public List<String> getReleaseArtifacts() { return releaseArtifacts != null ? releaseArtifacts : List.of(); }
     public void setReleaseArtifacts(List<String> releaseArtifacts) { this.releaseArtifacts = releaseArtifacts; }
