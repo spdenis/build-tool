@@ -21,6 +21,16 @@ final class GradleBuild {
             Pattern.compile("rootProject\\.name\\s*=\\s*[\"']([^\"']+)[\"']");
     private static final Pattern INCLUDE =
             Pattern.compile("\\binclude\\s*\\(?((?:\\s*[\"'][^\"'\\n]+[\"']\\s*,?)+)\\)?");
+    // include(*arrayOf("a", "b")) / include(*listOf(...).toTypedArray())
+    private static final Pattern INCLUDE_SPREAD = Pattern.compile(
+            "\\binclude\\s*\\(\\s*\\*\\s*(?:arrayOf|listOf|setOf)\\s*\\(((?:\\s*[\"'][^\"'\\n]+[\"']\\s*,?)+)\\)");
+    // listOf("a", "b").forEach { include(it) } / ["a", "b"].each { include it }
+    private static final Pattern INCLUDE_EACH = Pattern.compile(
+            "(?:(?:arrayOf|listOf|setOf|mutableListOf)\\s*\\(|\\[)((?:\\s*[\"'][^\"'\\n]+[\"']\\s*,?)+)[)\\]]"
+                    + "\\s*\\.\\s*(?:forEach|each)\\s*\\{[^{}]*?\\binclude\\b");
+    private static final Pattern ANY_INCLUDE = Pattern.compile("\\binclude\\s*[(\"' ]");
+    private static final java.util.Set<String> WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GradleBuild.class);
     private static final Pattern QUOTED = Pattern.compile("[\"']([^\"'\\n]+)[\"']");
     private static final Pattern PROJECT_DIR = Pattern.compile(
             "project\\(\\s*[\"']([^\"']+)[\"']\\s*\\)\\.projectDir\\s*=\\s*(?:file|File)\\(\\s*[\"']([^\"']+)[\"']\\s*\\)");
@@ -39,6 +49,12 @@ final class GradleBuild {
 
     static GradleBuild load(Path repoRoot) {
         GradleScript settings = GradleScript.read(firstExisting(repoRoot, "settings.gradle", "settings.gradle.kts"));
+        if (settings != null && Files.isRegularFile(repoRoot.resolve("settings.gradle"))
+                && Files.isRegularFile(repoRoot.resolve("settings.gradle.kts"))
+                && WARNED.add(repoRoot + ":both")) {
+            log.warn("[{}] has both settings.gradle and settings.gradle.kts: settings.gradle is read (as Gradle does)"
+                    + " — remove the stale one", repoRoot.getFileName());
+        }
         String rootName = repoRoot.getFileName().toString();
         Map<String, Path> dirByPath = new LinkedHashMap<>();
 
@@ -47,10 +63,33 @@ final class GradleBuild {
             while (nm.find()) {
                 if (settings.isCode(nm.start())) { rootName = nm.group(1); break; }
             }
-            Matcher im = INCLUDE.matcher(settings.text);
-            while (im.find()) {
-                if (!settings.isCode(im.start())) continue;
-                Matcher q = QUOTED.matcher(im.group(1));
+            java.util.Set<Integer> understood = new java.util.HashSet<>();
+            List<String> includeArgs = new ArrayList<>();
+            for (Pattern pattern : List.of(INCLUDE, INCLUDE_SPREAD, INCLUDE_EACH)) {
+                Matcher im = pattern.matcher(settings.text);
+                while (im.find()) {
+                    // a string template ("$x", "${x}") is a computed path: reported below as not understood
+                    if (!settings.isCode(im.start()) || im.group(1).contains("$")) continue;
+                    includeArgs.add(im.group(1));
+                    int inc = settings.text.indexOf("include", im.start());
+                    if (pattern == INCLUDE_EACH) inc = im.end() - "include".length();
+                    understood.add(inc);
+                }
+            }
+            // an include the tool cannot read (computed paths): its projects are missing from the build order
+            Matcher any = ANY_INCLUDE.matcher(settings.text);
+            while (any.find()) {
+                if (!settings.isCode(any.start()) || understood.contains(any.start())) continue;
+                if (WARNED.add(repoRoot + ":" + any.start())) {
+                    int ls = settings.text.lastIndexOf('\n', any.start()) + 1;
+                    int le = settings.text.indexOf('\n', any.start());
+                    log.warn("[{}] include not understood in {} (only literal project paths are read), its projects"
+                                    + " are ignored: {}", repoRoot.getFileName(), settings.file.getFileName(),
+                            settings.text.substring(ls, le < 0 ? settings.text.length() : le).trim());
+                }
+            }
+            for (String args : includeArgs) {
+                Matcher q = QUOTED.matcher(args);
                 while (q.find()) {
                     String path = normalize(q.group(1));
                     // include ':a:b' implicitly includes ':a' as well.

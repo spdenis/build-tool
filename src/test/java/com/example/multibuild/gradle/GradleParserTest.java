@@ -203,4 +203,50 @@ class GradleParserTest {
     private static List<String> deps(Module m) {
         return m.getDependencies().stream().map(d -> d.getArtifact().toString()).toList();
     }
+
+    private List<String> projectPaths() {
+        return GradleBuild.load(repo).projects.stream().map(GradleBuild.Project::path).toList();
+    }
+
+    @Test
+    void settings_includeForms() {
+        write(repo.resolve("settings.gradle.kts"), """
+                rootProject.name = "app"
+                include(
+                    ":core",
+                    ":api"
+                )
+                include("web", "cli")
+                include(*arrayOf("spread-a", "spread-b"))
+                listOf("each-a", "each-b").forEach { include(it) }
+                listOf("each-c").forEach { name ->
+                    include(name)
+                }
+                """);
+
+        assertThat(projectPaths()).containsExactly(":", ":core", ":api", ":web", ":cli",
+                ":spread-a", ":spread-b", ":each-a", ":each-b", ":each-c");
+    }
+
+    @Test
+    void settings_groovyEachAndPlainInclude() {
+        write(repo.resolve("settings.gradle"), """
+                rootProject.name = 'app'
+                include 'core', ':api'
+                ['x', 'y'].each { include it }
+                """);
+
+        assertThat(projectPaths()).containsExactly(":", ":core", ":api", ":x", ":y");
+    }
+
+    @Test
+    void settings_computedIncludeIsSkippedWithoutBreakingTheRest() {
+        write(repo.resolve("settings.gradle.kts"), """
+                rootProject.name = "app"
+                include(":core")
+                file("modules").listFiles()!!.forEach { include(":modules:${it.name}") }
+                """);
+
+        assertThat(projectPaths()).containsExactly(":", ":core");
+    }
 }
