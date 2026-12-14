@@ -132,7 +132,7 @@ class ExternalVersionFunctionalTest {
 
         branchService.apply(repo, "main", config);
 
-        assertThat(versionUpdater.getRootVersion(repo)).isEqualTo("1.0.0-feature/abc-SNAPSHOT");
+        assertThat(versionUpdater.getRootVersion(repo)).isEqualTo("1.0.0-feature-abc-SNAPSHOT");
     }
 
     // A Lightspeed repo follows the external model too: no bare <numeric>-SNAPSHOT in its files, the pipeline

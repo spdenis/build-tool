@@ -56,6 +56,20 @@ public class BranchService {
 
     private ExternalVersion externalVersion = ExternalVersion.DISABLED;
 
+    // Maps the branch name to its text in versions (snapshot.version.branch-case).
+    private com.example.multibuild.version.BranchVersionMapper branchMapper =
+            com.example.multibuild.version.BranchVersionMapper.DEFAULT;
+
+    @Autowired(required = false)
+    public void setBranchVersionMapper(com.example.multibuild.version.BranchVersionMapper mapper) {
+        this.branchMapper = mapper != null ? mapper : com.example.multibuild.version.BranchVersionMapper.DEFAULT;
+    }
+
+    // The integration branch as it appears in versions.
+    private String branchInVersion() {
+        return com.example.multibuild.version.BranchVersionMapper.versionText(integrationBranch, branchMapper);
+    }
+
     @Autowired(required = false)
     public void setExternalVersion(ExternalVersion externalVersion) {
         this.externalVersion = externalVersion != null ? externalVersion : ExternalVersion.DISABLED;
@@ -87,7 +101,7 @@ public class BranchService {
     // Behaviour on mismatch controlled by snapshot.version.mismatch ("fail" or "fix").
     public void validateVersions(List<Path> repoDirs, Map<Path, RepoConfig> repoConfigByPath) {
         boolean fixMode = "fix".equalsIgnoreCase(versionMismatchMode);
-        String requiredSuffix = "-" + integrationBranch + "-SNAPSHOT";
+        String requiredSuffix = "-" + branchInVersion() + "-SNAPSHOT";
         List<String> violations = new ArrayList<>();
 
         for (Path repoDir : repoDirs) {
@@ -163,7 +177,7 @@ public class BranchService {
                 if (patchMismatch) {
                     violations.add("  " + repoDir.getFileName() + ": version is '" + version +
                             "' (patch mode expects a patch version, e.g. '1.1.0.1" +
-                            (lightspeed ? "" : "-" + integrationBranch) + "-SNAPSHOT')");
+                            (lightspeed ? "" : "-" + branchInVersion()) + "-SNAPSHOT')");
                 } else if (lightspeed) {
                     violations.add("  " + repoDir.getFileName() + ": version is '" + version +
                             "' (Lightspeed repos must use bare -SNAPSHOT, e.g. '1.0.1-SNAPSHOT'" +
@@ -253,7 +267,7 @@ public class BranchService {
         boolean lightspeed = isLightspeed(config);
         if (buildMode == BuildMode.PATCH) {
             String newVersion = patchVersionResolver.resolve(repoDir)
-                    + (lightspeed ? "" : "-" + integrationBranch) + "-SNAPSHOT";
+                    + (lightspeed ? "" : "-" + branchInVersion()) + "-SNAPSHOT";
             versionUpdater.setVersions(repoDir, newVersion);
             return newVersion;
         }
@@ -267,7 +281,7 @@ public class BranchService {
             versionUpdater.setVersions(repoDir, newVersion);
             return newVersion;
         }
-        return versionUpdater.updateVersions(repoDir, integrationBranch);
+        return versionUpdater.updateVersions(repoDir, branchInVersion());
     }
 
     // Whether a repo gets the branch-only version (<branch>-SNAPSHOT, no numeric part).
@@ -276,7 +290,7 @@ public class BranchService {
     }
 
     private String branchOnlyVersion() {
-        return integrationBranch + "-SNAPSHOT";
+        return branchInVersion() + "-SNAPSHOT";
     }
 
     private boolean isLightspeed(RepoConfig config) {

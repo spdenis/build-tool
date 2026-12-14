@@ -49,7 +49,7 @@ class DependencyVersionServiceExternalTest {
     void externalRepo_keepsItsVersion_mavenLightspeedRepoIsExpanded() {
         Map<String, String> v = pushed(new ExternalVersion(true, "version", "feature/abc"), Map.of());
         assertThat(v).containsEntry("g:lib", "feature-abc-SNAPSHOT")
-                .containsEntry("m:app", "1.0.1-feature/abc-SNAPSHOT");
+                .containsEntry("m:app", "1.0.1-feature-abc-SNAPSHOT");
     }
 
     @Test

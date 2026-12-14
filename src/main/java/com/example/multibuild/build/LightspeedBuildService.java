@@ -411,7 +411,8 @@ public class LightspeedBuildService implements BuildService {
                     String v = a.getVersion();
                     if (v.endsWith("-SNAPSHOT")) {
                         v = v.substring(0, v.length() - "-SNAPSHOT".length())
-                                + "-" + integrationBranch + "-SNAPSHOT";
+                                + "-" + com.example.multibuild.version.BranchVersionMapper.SLASH_TO_DASH
+                                        .map(integrationBranch) + "-SNAPSHOT";
                     }
                     return new Artifact(a.getGroupId(), a.getArtifactId(), v);
                 })

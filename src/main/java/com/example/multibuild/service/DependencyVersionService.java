@@ -133,7 +133,9 @@ public class DependencyVersionService {
     // "1.0.1-SNAPSHOT" + "integration" → "1.0.1-integration-SNAPSHOT"
     // Already-expanded versions (ending with -<branch>-SNAPSHOT) are returned unchanged.
     private static String expandVersion(String version, String branch) {
-        String branchSuffix = "-" + branch + "-SNAPSHOT";
+        // the pipeline writes the branch with '/' replaced by '-' (a '/' breaks the Maven repository layout)
+        String branchSuffix = "-" + com.example.multibuild.version.BranchVersionMapper.SLASH_TO_DASH.map(branch)
+                + "-SNAPSHOT";
         if (version.endsWith(branchSuffix)) return version;
         if (version.endsWith("-SNAPSHOT")) {
             return version.substring(0, version.length() - "-SNAPSHOT".length()) + branchSuffix;

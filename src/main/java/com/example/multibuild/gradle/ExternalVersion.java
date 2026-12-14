@@ -195,9 +195,18 @@ public class ExternalVersion {
         this.groupPattern = groupPattern;
     }
 
+    // Maps the branch name to its text in versions (snapshot.version.branch-case).
+    private com.example.multibuild.version.BranchVersionMapper branchMapper =
+            com.example.multibuild.version.BranchVersionMapper.DEFAULT;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setBranchVersionMapper(com.example.multibuild.version.BranchVersionMapper mapper) {
+        this.branchMapper = mapper != null ? mapper : com.example.multibuild.version.BranchVersionMapper.DEFAULT;
+    }
+
     // The snapshot version of the integration branch.
     public String snapshotVersion() {
-        return snapshotVersion(integrationBranch);
+        return snapshotVersion(com.example.multibuild.version.BranchVersionMapper.versionText(integrationBranch, branchMapper));
     }
 
     public static String snapshotVersion(String branch) {

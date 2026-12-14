@@ -151,6 +151,31 @@ class MultiBuildFunctionalTest {
     }
 
     @Test
+    void branch_upperCaseBranch_lowerCaseVersion_gitBranchUnchanged() throws Exception {
+        ReflectionTestUtils.setField(branchService, "integrationBranch", "RELEASE/ABC-12");
+        ReflectionTestUtils.setField(branchService, "branchOnly", true);
+        branchService.setBranchVersionMapper(com.example.multibuild.version.BranchVersionMapper.LOWER);
+        Path remote = initRemoteRepo("repo-a");
+        Path work = workPath("repo-a");
+        gitService.cloneRepo(remote.toUri().toString(), work);
+
+        branchService.apply(work, "main", new RepoConfig());
+
+        assertThat(pomVersionUpdater.getRootVersion(work)).isEqualTo("release-abc-12-SNAPSHOT");
+        try (org.eclipse.jgit.api.Git g = org.eclipse.jgit.api.Git.open(work.toFile())) {
+            assertThat(g.getRepository().getBranch()).isEqualTo("RELEASE/ABC-12");
+        }
+        branchService.validateVersions(List.of(work), Map.of(work, new RepoConfig()));
+
+        // with the numeric part too
+        ReflectionTestUtils.setField(branchService, "branchOnly", false);
+        assertThatThrownBy(() -> branchService.validateVersions(List.of(work), Map.of(work, new RepoConfig())))
+                .hasMessageContaining("-release-abc-12-SNAPSHOT");
+        pomVersionUpdater.setVersions(work, "1.0.0-release-abc-12-SNAPSHOT");
+        branchService.validateVersions(List.of(work), Map.of(work, new RepoConfig()));
+    }
+
+    @Test
     void branch_newBranch_branchOnly_lightspeedKeepsBareNumericSnapshot() throws Exception {
         ReflectionTestUtils.setField(branchService, "branchOnly", true);
         Path remote = initRemoteRepo("repo-a");
